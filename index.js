@@ -6,7 +6,8 @@ const {
     StringSelectMenuBuilder,
     ModalBuilder,
     TextInputBuilder,
-    TextInputStyle
+    TextInputStyle,
+    PermissionFlagsBits
 } = require("discord.js"); require("dotenv").config();
 
 const http = require('http');
@@ -123,6 +124,39 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 const ruleList = serverRules.map(r => `• **${r.id}** (${r.label}): ${r.desc}`).join('\n');
                 return interaction.reply({ content: `**configured rules:**\n${ruleList}`, ephemeral: true });
             }
+        }
+
+        if (commandName === 'lock' || commandName === 'unlock') {
+            const isLocking = commandName === 'lock';
+            const targetChannel = options.getChannel('channel') || interaction.channel;
+
+            if (!targetChannel.isTextBased()) {
+                return interaction.reply({ content: 'target must be a text channel.', ephemeral: true });
+            }
+
+            await interaction.deferReply({ ephemeral: true });
+
+            const rolesToUpdate = [interaction.guild.id];
+
+            targetChannel.permissionOverwrites.cache.forEach((overwrite, id) => {
+                if (overwrite.type === 0 && overwrite.allow.has(PermissionFlagsBits.SendMessages)) {
+                    rolesToUpdate.push(id);
+                }
+            });
+
+            for (const roleId of rolesToUpdate) {
+                await targetChannel.permissionOverwrites.edit(roleId, {
+                    SendMessages: isLocking ? false : null,
+                    SendMessagesInThreads: isLocking ? false : null
+                }).catch(() => null);
+            }
+
+            const notice = isLocking 
+                ? '**channel has been locked.**' 
+                : '**channel unlocked.**';
+
+            await targetChannel.send(notice).catch(() => null);
+            return interaction.editReply(`channel <#${targetChannel.id}> has been ${isLocking ? 'locked' : 'unlocked'}.`);
         }
     }
 
