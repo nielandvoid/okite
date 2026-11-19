@@ -1,0 +1,128 @@
+module.exports = {
+    ban: {
+        summary: 'ban a user',
+        syntax: 'ban <user> [duration] [--urgent] [--rule <id>] [reason]',
+        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--rule` — associate rule ID\ndefault duration: `permanent`\nattachment prompt: `24h`\nreply-targeting supported.',
+        perm: 'Ban Members'
+    },
+    kick: {
+        summary: 'kick a user',
+        syntax: 'kick <user> [--rule <id>] [reason]',
+        desc: 'kicks a user.\nthe user is removed from the server and an infraction is recorded. their messages are kept, and they can rejoin with a new invite. cite a rule with [--rule <id>], or give a [reason].',
+        perm: 'Kick Members'
+    },
+    softban: {
+        summary: 'ban + instantaneous unban; purges recent messages + kicks the user essentially',
+        syntax: 'softban <user> [--rule <id>] [reason]',
+        desc: 'ban → immediate unban. removes guild membership without restricting re-entry.\n7d transcript; staff decide whether to archive attachments. manual ban reversals within 60s are classified as softbans.',
+        perm: 'Ban Members'
+    },
+    mute: {
+        summary: 'mute / time-out user',
+        syntax: 'mute <user> [duration] [--rule <id>] [reason]',
+        desc: 'native discord timeout.\ndurations exceeding discord\'s 28-day cap are renewed automatically. indefinite timeouts persist until revoked.\ndefault duration: `permanent`\naliases: `m`, `timeout`',
+        perm: 'Timeout Members'
+    },
+    unmute: {
+        summary: 'unmute / remove a user\'s timeout',
+        syntax: 'unmute <user>',
+        desc: 'unmutes a user.\nthe timeout is removed and the open mute infraction is closed, so it stops being renewed. alias: `untimeout`.',
+        perm: 'Timeout Members'
+    },
+    purge: {
+        summary: 'purge',
+        syntax: 'purge <count> [user ...]',
+        desc: 'bulk message deletion. supports user and reply-range filtering.\ndeletion limit: `1000`\nuser filters: `10` (prefix) / `3` (slash)\nrange confirmation threshold: `200`\nmessages older than 14d fall back to individual deletion. purge logs precede deletion.',
+        perm: 'Manage Messages'
+    },
+    cite: {
+        summary: 'cite a rule against a message',
+        syntax: 'cite <rule id>\ncite custom <reason>',
+        desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the specified rule are logged to the citation-logs, an infraction is recorded for the author, then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
+        perm: 'Manage Messages'
+    },
+    lock: {
+        summary: 'lock a channel',
+        syntax: 'lock [#channel]',
+        desc: 'locks a channel.\nsend messages (and in threads) is denied for @everyone and every role with an explicit allow there, and the changed roles are recorded. [#channel] defaults to the current one.',
+        perm: 'Manage Channels'
+    },
+    unlock: {
+        summary: 'unlocks a locked channel',
+        syntax: 'unlock [#channel]',
+        desc: 'unlocks a channel.\nsend messages is restored for the roles `lock` recorded. [#channel] defaults to the current one.',
+        perm: 'Manage Channels'
+    },
+    infraction: {
+        summary: 'lists users\' infractions',
+        syntax: 'infraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [reason]\ninfraction edit <id> <reason>\ninfraction void <id> <reason>\ninfraction restore <id>\ninfraction delete <id>',
+        desc: 'guild-scoped infraction index. case IDs are sequential and non-reusable.\n`view` — case lookup\n`user` — target history\n`moderator` — issuer history\n`recent` — latest 25 records\n`add` — manual entry\n`edit` — amend reason\n`void` — invalidate without deletion\n`restore` — reinstate voided record\n`delete` — irreversible deletion; logged prior to execution\naliases: `infractions`, `inf`, `history`',
+        perm: 'Manage Messages'
+    },
+    alias: {
+        summary: 'set a command alias',
+        syntax: 'alias add <name> <command...>\nalias remove <name>\nalias list',
+        desc: 'makes your own commands.\na command word is defined that expands to another command before it runs, e.g. `alias add warn infraction add`. `$1` to `$9` are the words typed after it, `$*` is all of them. placeholders written as <user> or <duration> take the next word typed, and <reason...> takes the rest.',
+        perm: 'Manage Channels'
+    },
+    setlog: {
+        summary: 'configure log-channels by log-type',
+        syntax: 'setlog <#channel> [general|citation|purge|moderation|messages|members|voice|server]\nsetlog reset [type]',
+        desc: 'routes a log type to a channel.\nunset types fall back to `general`, and `general` is the default when [type] is omitted. `reset` clears one. the channel must be a text channel that can be written to.',
+        perm: 'Manage Channels'
+    },
+    logchannels: {
+        summary: 'view log-channels',
+        syntax: 'logchannels',
+        desc: 'shows the log channels.\nevery log type is listed with the channel it resolves to, including the `general` fallback.',
+        perm: 'Manage Channels'
+    },
+    prefix: {
+        summary: 'view / configure bot prefix',
+        syntax: 'prefix\nprefix set <prefix>\nprefix reset',
+        desc: 'shows or changes the prefix.\n`prefix set <prefix>` takes 1 to 5 characters, `prefix reset` goes back to the default. per server.',
+        perm: 'Manage Channels'
+    },
+    autopurge: {
+        summary: 'configure auto-purge',
+        syntax: 'autopurge\nautopurge commands on|off\nautopurge parent on|off',
+        desc: 'auto-deletes after use.\ntwo per-server switches. `commands` deletes the command and its reply once it has run, except for commands that only show information. `parent` deletes the cited message once it has been logged.',
+        perm: 'Manage Channels'
+    },
+    autocorrect: {
+        summary: 'auto-corrects minor command typos',
+        syntax: 'autocorrect\nautocorrect on|off',
+        desc: 'fixes mistyped commands.\nwhen on, a mistyped command word runs if exactly one command fits, and the correction is shown. only command and subcommand words are corrected, never users, ids, rules or reasons.',
+        perm: 'Manage Channels'
+    },
+    requirerule: {
+        summary: 'forces a rule requirement for every mod-action',
+        syntax: 'requirerule\nrequirerule on|off',
+        desc: 'makes a rule compulsory.\nwhen on, `ban`, `kick`, `softban`, `mute` and `infraction add` need a rule id, or `custom` with a reason. when off (the default), the rule is optional and none is recorded as custom. per server.',
+        perm: 'Manage Channels'
+    },
+    timezone: {
+        summary: 'configure server\'s timezone',
+        syntax: 'timezone\ntimezone <zone>\ntimezone reset',
+        desc: 'sets the server time zone.\ntimes written into text, like the purge preview, are shown in it. discord timestamps follow each reader\'s own zone. <zone> is an offset like `UTC+5:30` or `-4`, or a name like `Asia/Kolkata`. `reset` goes back to the default. alias: `tz`.',
+        perm: 'Manage Channels'
+    },
+    rule: {
+        summary: 'configure server-rules',
+        syntax: 'rule list\nrule remove <id>',
+        desc: 'lists or removes rules.\nrules are stored per server, and every infraction keeps a snapshot of the rule text from when it was recorded. use `/rule add` to add one.',
+        perm: 'Manage Channels'
+    },
+    ping: {
+        summary: 'show latency / uptime',
+        syntax: 'ping',
+        desc: 'shows latency + uptime.\ngateway ping\ndiscord API latency\ndatabase latency (supabase / mongodb)\nuptime',
+        perm: 'Manage Messages'
+    },
+    help: {
+        summary: 'seek help',
+        syntax: 'help [command]',
+        desc: 'lists the commands.\nevery command is listed by group, or with [command], its syntax, description and required permission.',
+        perm: 'Manage Messages'
+    }
+};
