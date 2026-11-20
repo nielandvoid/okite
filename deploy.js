@@ -91,6 +91,12 @@ const commands = [
         .addBooleanOption(o => o.setName("enabled").setDescription("enable / disable rule requirement")),
 
     new SlashCommandBuilder()
+        .setName("messagelogs")
+        .setDescription(help.messagelogs.summary)
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+        .addBooleanOption(o => o.setName("enabled").setDescription("enable / disable message logs")),
+
+    new SlashCommandBuilder()
         .setName("alias")
         .setDescription(help.alias.summary)
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
