@@ -2,7 +2,7 @@ module.exports = {
     ban: {
         summary: 'ban a user',
         syntax: 'ban <user> [duration] [--urgent] [--rule <id>] [reason]',
-        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--rule` — associate rule ID\ndefault duration: `permanent`\nattachment prompt: `24h`\nreply-targeting supported.',
+        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--rule` — associate rule ID\ndefault duration: `permanent`\ncleanup policy: `bancleanup`\nreply-targeting supported.',
         perm: 'Ban Members'
     },
     kick: {
@@ -14,7 +14,7 @@ module.exports = {
     softban: {
         summary: 'ban + instantaneous unban; purges recent messages + kicks the user essentially',
         syntax: 'softban <user> [--rule <id>] [reason]',
-        desc: 'ban → immediate unban. removes guild membership without restricting re-entry.\n7d transcript; staff decide whether to archive attachments. manual ban reversals within 60s are classified as softbans.',
+        desc: 'ban → immediate unban. removes guild membership without restricting re-entry.\nmessage retention governed by `bancleanup`. manual ban reversals within 60s are classified as softbans.',
         perm: 'Ban Members'
     },
     mute: {
@@ -22,6 +22,30 @@ module.exports = {
         syntax: 'mute <user> [duration] [--rule <id>] [reason]',
         desc: 'native discord timeout.\ndurations exceeding discord\'s 28-day cap are renewed automatically. indefinite timeouts persist until revoked.\ndefault duration: `permanent`\naliases: `m`, `timeout`',
         perm: 'Timeout Members'
+    },
+    unban: {
+        summary: 'lift a ban',
+        syntax: 'unban <user> [reason]',
+        desc: 'unbans a user by mention or id, and closes their open ban infraction so a timed ban stops counting. refuses when they aren\'t banned. alias: `pardon`.',
+        perm: 'Ban Members'
+    },
+    setnick: {
+        summary: 'change a user\'s server-specific display name',
+        syntax: 'setnick <user> <nickname>',
+        desc: 'sets a member\'s server nickname. with no nickname it changes nothing. `reset` clears it. the user can be a mention, an id, or a name okite will confirm. reply to their message to skip <user>. alias: `nick`.',
+        perm: 'Manage Nicknames'
+    },
+    slowmode: {
+        summary: 'set or revert a channel\'s slowmode',
+        syntax: 'slowmode <time> [#channel]\nslowmode revert [#channel]',
+        desc: 'sets slowmode to a time like `5s`, `10s`, `2m`, `1h` (up to 6 hours), or `off`. `revert` goes back to the slowmode the channel had before the last change, or to none if okite has no record of one. the previous value is kept in memory until okite restarts. [#channel] defaults to the current one. alias: `slow`.',
+        perm: 'Manage Channels'
+    },
+    sendmessage: {
+        summary: 'send message as okite',
+        syntax: 'sendmessage #channel <message>',
+        desc: 'post a message as the bot.\nmentions: disabled\naudit logging: mandatory\nalias: `say`',
+        perm: 'Manage Messages'
     },
     unmute: {
         summary: 'unmute / remove a user\'s timeout',
@@ -85,8 +109,8 @@ module.exports = {
     },
     autopurge: {
         summary: 'configure auto-purge',
-        syntax: 'autopurge\nautopurge commands on|off\nautopurge parent on|off',
-        desc: 'auto-deletes after use.\ntwo per-server switches. `commands` deletes the command and its reply once it has run, except for commands that only show information. `parent` deletes the cited message once it has been logged.',
+        syntax: 'autopurge\nautopurge commands on|off\nautopurge parent on|off\nautopurge result on|off',
+        desc: 'auto-deletes after use.\nthree per-server switches. `commands` deletes the command and its reply once it has run, except for commands that only show information. `parent` deletes the cited message once it has been logged. `result` deletes only the bot\'s "purged N messages." reply, about 5 seconds after a `!purge`, and works on its own.',
         perm: 'Manage Channels'
     },
     autocorrect: {
@@ -99,6 +123,12 @@ module.exports = {
         summary: 'forces a rule requirement for every mod-action',
         syntax: 'requirerule\nrequirerule on|off',
         desc: 'makes a rule compulsory.\nwhen on, `ban`, `kick`, `softban`, `mute` and `infraction add` need a rule id, or `custom` with a reason. when off (the default), the rule is optional and none is recorded as custom. per server.',
+        perm: 'Manage Channels'
+    },
+    bancleanup: {
+        summary: 'clear a banned user\'s messages once their transcript is built',
+        syntax: 'bancleanup\nbancleanup on|off [days]',
+        desc: 'configure post-ban archival and message deletion.\n`on` — archive transcripts and attachments, then purge\n`off` — defer deletion pending moderator input\nscope: `ban` / `softban`\nlookback: `1–30d`\ndefault: `7d`, `enabled`\noverride: `--urgent`',
         perm: 'Manage Channels'
     },
     messagelogs: {
