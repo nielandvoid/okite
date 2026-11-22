@@ -59,6 +59,12 @@ module.exports = {
         desc: 'bulk message deletion. supports user and reply-range filtering.\ndeletion limit: `1000`\nuser filters: `10` (prefix) / `3` (slash)\nrange confirmation threshold: `200`\nmessages older than 14d fall back to individual deletion. purge logs precede deletion.',
         perm: 'Manage Messages'
     },
+    'obliterate': {
+        summary: 'purges all messages by a user server-wide',
+        syntax: 'obliterate <user>',
+        desc: 'guild-wide message purge by author ID.\nscope: accessible text channels, threads and voice-channel chats\nlookback: unrestricted\nconfirmation: mandatory\nirreversible. subject to discord rate limits.',
+        perm: 'Manage Messages'
+    },
     cite: {
         summary: 'cite a rule against a message',
         syntax: 'cite <rule id>\ncite custom <reason>',
@@ -148,6 +154,12 @@ module.exports = {
         syntax: 'rule list\nrule remove <id>',
         desc: 'lists or removes rules.\nrules are stored per server, and every infraction keeps a snapshot of the rule text from when it was recorded. use `/rule add` to add one.',
         perm: 'Manage Channels'
+    },
+    'security-audit': {
+        summary: 'audit server for potential security vulnerabilities',
+        syntax: 'security-audit',
+        desc: 'audits the server for risky configuration and sends the result only to you, with the full report attached.\nflags roles that hold escalated permissions (split by whether they sit below or above okite), Administrator roles, roles that can hand out an Administrator role, other bots with Administrator, and @everyone permissions. also checks staff and log channels visible to everyone, overrides that delegate management, channels that open up a private category, the verification level, explicit media filter, 2FA, invites, webhooks and the widget. aliases: `audit`, `securityaudit`.',
+        perm: 'Manage Server'
     },
     ping: {
         summary: 'show latency / uptime',
