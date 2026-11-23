@@ -1,25 +1,25 @@
 module.exports = {
     ban: {
         summary: 'ban a user',
-        syntax: 'ban <user> [duration] [--urgent] [--rule <id>] [reason]',
-        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--rule` — associate rule ID\ndefault duration: `permanent`\ncleanup policy: `bancleanup`\nreply-targeting supported.',
+        syntax: 'ban <user> [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]',
+        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--silent` / `-s` — suppress DM\n`--modnote` / `--mn` — append DM note\n`--rule` — associate rule ID\ndefault duration: `permanent`\ncleanup policy: `bancleanup`\nreply-targeting supported.',
         perm: 'Ban Members'
     },
     kick: {
         summary: 'kick a user',
-        syntax: 'kick <user> [--rule <id>] [reason]',
+        syntax: 'kick <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
         desc: 'kicks a user.\nthe user is removed from the server and an infraction is recorded. their messages are kept, and they can rejoin with a new invite. cite a rule with [--rule <id>], or give a [reason].',
         perm: 'Kick Members'
     },
     softban: {
         summary: 'ban + instantaneous unban; purges recent messages + kicks the user essentially',
-        syntax: 'softban <user> [--rule <id>] [reason]',
+        syntax: 'softban <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
         desc: 'ban → immediate unban. removes guild membership without restricting re-entry.\nmessage retention governed by `bancleanup`. manual ban reversals within 60s are classified as softbans.',
         perm: 'Ban Members'
     },
     mute: {
         summary: 'mute / time-out user',
-        syntax: 'mute <user> [duration] [--rule <id>] [reason]',
+        syntax: 'mute <user> [duration] [--silent] [--rule <id>] [reason] [--mn <note>]',
         desc: 'native discord timeout.\ndurations exceeding discord\'s 28-day cap are renewed automatically. indefinite timeouts persist until revoked.\ndefault duration: `permanent`\naliases: `m`, `timeout`',
         perm: 'Timeout Members'
     },
@@ -49,7 +49,7 @@ module.exports = {
     },
     unmute: {
         summary: 'unmute / remove a user\'s timeout',
-        syntax: 'unmute <user>',
+        syntax: 'unmute <user> [--silent] [reason] [--mn <note>]',
         desc: 'unmutes a user.\nthe timeout is removed and the open mute infraction is closed, so it stops being renewed. alias: `untimeout`.',
         perm: 'Timeout Members'
     },
@@ -67,7 +67,7 @@ module.exports = {
     },
     cite: {
         summary: 'cite a rule against a message',
-        syntax: 'cite <rule id>\ncite custom <reason>',
+        syntax: 'cite <rule id> [--silent] [--mn <note>]\ncite custom <reason> [--silent] [--mn <note>]',
         desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the specified rule are logged to the citation-logs, an infraction is recorded for the author, then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
         perm: 'Manage Messages'
     },
@@ -85,7 +85,7 @@ module.exports = {
     },
     infraction: {
         summary: 'lists users\' infractions',
-        syntax: 'infraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [reason]\ninfraction edit <id> <reason>\ninfraction void <id> <reason>\ninfraction restore <id>\ninfraction delete <id>',
+        syntax: 'infraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
         desc: 'guild-scoped infraction index. case IDs are sequential and non-reusable.\n`view` — case lookup\n`user` — target history\n`moderator` — issuer history\n`recent` — latest 25 records\n`add` — manual entry\n`edit` — amend reason\n`void` — invalidate without deletion\n`restore` — reinstate voided record\n`delete` — irreversible deletion; logged prior to execution\naliases: `infractions`, `inf`, `history`',
         perm: 'Manage Messages'
     },
@@ -129,6 +129,12 @@ module.exports = {
         summary: 'forces a rule requirement for every mod-action',
         syntax: 'requirerule\nrequirerule on|off',
         desc: 'makes a rule compulsory.\nwhen on, `ban`, `kick`, `softban`, `mute` and `infraction add` need a rule id, or `custom` with a reason. when off (the default), the rule is optional and none is recorded as custom. per server.',
+        perm: 'Manage Channels'
+    },
+    userdms: {
+        summary: 'DM users on mod-actions (ban, kick, etc.)',
+        syntax: 'userdms\nuserdms on|off\nuserdms <ban|kick|mute|unmute|warn|cite|void> on|off\nuserdms moderator on|off',
+        desc: 'opt-in notifications. off by default. when on, okite DMs a member when they are banned, softbanned, kicked, muted, unmuted or warned, when their mute ends, when one of their messages is cited, or when an infraction against them is voided or deleted, with the server, what happened, the reason, the rule, how long, and the infraction number.\nthe slash form is `/userdms enabled:true`, `/userdms action:ban send:false` and `/userdms show_moderator:true`. the moderator\'s name is hidden unless you turn it on. add `--silent` (or `-s`) to a command, or `silent:true` on the slash form, to skip the DM for that one action. add `--mn <note>` or `--modnote <note>` (it takes the rest of the line, so put it last) or `modnote` on the slash form to put a note from the moderator in the DM; it also shows in that action\'s log. the DM goes out before a ban or kick, so it can still be delivered. if their DMs are closed, the moderator is told. alias: `dms`.',
         perm: 'Manage Channels'
     },
     bancleanup: {
