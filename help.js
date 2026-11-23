@@ -43,8 +43,8 @@ module.exports = {
     },
     sendmessage: {
         summary: 'send message as okite',
-        syntax: 'sendmessage #channel <message>',
-        desc: 'post a message as the bot.\nmentions: disabled\naudit logging: mandatory\nalias: `say`',
+        syntax: 'sendmessage #channel [message]',
+        desc: 'post a message as the bot.\nattachment limit: `10` (prefix) / `3` (slash)\nmentions: disabled\naudit logging: mandatory\nalias: `say`',
         perm: 'Manage Messages'
     },
     unmute: {

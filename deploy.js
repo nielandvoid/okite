@@ -271,7 +271,10 @@ const commands = [
         .setDescription(help.sendmessage.summary)
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
         .addChannelOption(o => o.setName("channel").setDescription("where to send it").setRequired(true))
-        .addStringOption(o => o.setName("message").setDescription("what to send (2000 chars)").setRequired(true).setMaxLength(2000)),
+        .addStringOption(o => o.setName("message").setDescription("what to send (optional when a file is attached) (2000 chars)").setMaxLength(2000))
+        .addAttachmentOption(o => o.setName("file").setDescription("file-1"))
+        .addAttachmentOption(o => o.setName("file2").setDescription("file-2"))
+        .addAttachmentOption(o => o.setName("file3").setDescription("file-3")),
 
     new SlashCommandBuilder()
         .setName("unban")
