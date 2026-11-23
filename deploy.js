@@ -108,6 +108,50 @@ const commands = [
         .addBooleanOption(o => o.setName("show_moderator").setDescription("enable / disable moderator names in DMs (default: off)")),
 
     new SlashCommandBuilder()
+        .setName("watchdog")
+        .setDescription(help.watchdog.summary)
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+        .addBooleanOption(o => o.setName("enabled").setDescription("enable / disable watchdog"))
+        .addIntegerOption(o => o.setName("channels").setDescription("channel count (2-10, default 3)").setMinValue(2).setMaxValue(10))
+        .addIntegerOption(o => o.setName("seconds").setDescription("time window in seconds (5-300, default 30)").setMinValue(5).setMaxValue(300))
+        .addStringOption(o => o.setName("mute").setDescription("timeout or ban duration, e.g. 1h, 1d or perm; default 1d (10 chars)").setMaxLength(10)),
+
+    new SlashCommandBuilder()
+        .setName("honeypot")
+        .setDescription(help.honeypot.summary)
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+        .addChannelOption(o => o.setName("channel").setDescription("the trap channel nobody should post in"))
+        .addStringOption(o => o.setName("action").setDescription("action (default: softban)")
+            .addChoices({ name: "softban (ban and unban, which removes their messages from the last day)", value: "softban" }, { name: "ban", value: "ban" }, { name: "mute for 1 day", value: "mute" }))
+        .addBooleanOption(o => o.setName("invite").setDescription("enable / disable one-use rejoin invites via DM (softban only)"))
+        .addBooleanOption(o => o.setName("off").setDescription("turn the honeypot off")),
+
+    new SlashCommandBuilder()
+        .setName("modrole")
+        .setDescription(help.modrole.summary)
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+        .addRoleOption(o => o.setName("role").setDescription("the role to ping on alerts"))
+        .addBooleanOption(o => o.setName("off").setDescription("stop pinging a role")),
+
+    new SlashCommandBuilder()
+        .setName("appeals")
+        .setDescription(help.appeals.summary)
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+        .addSubcommand(sub => sub.setName("setup").setDescription("turn appeals on and pick the channel they go to")
+            .addChannelOption(o => o.setName("channel").setDescription("where appeals are posted for the mods").setRequired(true)))
+        .addSubcommand(sub => sub.setName("off").setDescription("stop taking appeals"))
+        .addSubcommand(sub => sub.setName("add").setDescription("add a question to the appeal form (up to 7, {action} becomes banned/muted/kicked/warned)")
+            .addStringOption(o => o.setName("question").setDescription("the question (45 chars)").setRequired(true).setMaxLength(45))
+            .addStringOption(o => o.setName("hint").setDescription("grey example text inside the answer box (100 chars)").setMaxLength(100)))
+        .addSubcommand(sub => sub.setName("remove").setDescription("remove a question")
+            .addIntegerOption(o => o.setName("number").setDescription("question number (1-7)").setRequired(true).setMinValue(1).setMaxValue(7)))
+        .addSubcommand(sub => sub.setName("block").setDescription("stop a user from appealing")
+            .addUserOption(o => o.setName("user").setDescription("user").setRequired(true)))
+        .addSubcommand(sub => sub.setName("unblock").setDescription("unblock user")
+            .addUserOption(o => o.setName("user").setDescription("user").setRequired(true)))
+        .addSubcommand(sub => sub.setName("list").setDescription("show the appeal settings and questions")),
+
+    new SlashCommandBuilder()
         .setName("bancleanup")
         .setDescription(help.bancleanup.summary)
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)

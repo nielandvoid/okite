@@ -137,6 +137,30 @@ module.exports = {
         desc: 'notifications to the member, on by default (turn them off with `userdms off`). when on, okite DMs a member when they are banned, softbanned, kicked, muted, unmuted or warned, when their mute ends, when one of their messages is cited, or when an infraction against them is voided or deleted, with the server, what happened, the reason, the rule, how long, and the infraction number.\nthe slash form is `/userdms enabled:true`, `/userdms action:ban send:false` and `/userdms show_moderator:true`. the moderator\'s name is hidden unless you turn it on. add `--silent` (or `-s`) to a command, or `silent:true` on the slash form, to skip the DM for that one action. add `--mn <note>` or `--modnote <note>` (it takes the rest of the line, so put it last) or `modnote` on the slash form to put a note from the moderator in the DM; it also shows in that action\'s log. the DM goes out before a ban or kick, so it can still be delivered. if their DMs are closed, the moderator is told. alias: `dms`.',
         perm: 'Manage Channels'
     },
+    watchdog: {
+        summary: 'catch compromised accounts',
+        syntax: 'watchdog\nwatchdog on|off\nwatchdog channels <2-10>\nwatchdog seconds <5-300>\nwatchdog mute <duration>',
+        desc: 'flags identical payloads across multiple channels. staff exempt.\n**trigger criteria**\n`3` channels within `30s` by default\nURL / attachment / minimum `20 chars`\n**mitigation**\nduplicate deletion, infraction entry, user DM and mod-role ping.\ndefault: `mute 1d`\ndefault state: `enabled`',
+        perm: 'Manage Channels'
+    },
+    honeypot: {
+        summary: 'set honeypot channel for compromised accounts',
+        syntax: 'honeypot\nhoneypot #channel [softban|ban|mute]\nhoneypot invite on|off\nhoneypot off',
+        desc: 'anyone who is not staff and posts in the honeypot channel is softbanned by default (banned and unbanned, which removes their messages from the last day), or banned, or muted for a day. the message is deleted, an infraction is recorded and it is logged. name the channel something nobody should type in, and tell members not to.\nwith `invite on` (off by default), a softban DM includes a one-use invite that lasts 7 days, since the account was most likely compromised.',
+        perm: 'Manage Channels'
+    },
+    appeals: {
+        summary: 'allows members to appeal mod-actions via post-action DM',
+        syntax: 'appeals\nappeals setup #channel\nappeals off\nappeals add <question> | <hint>\nappeals remove <number>\nappeals block @user\nappeals unblock @user',
+        desc: 'configure appeals for individual infractions.\n**constraints**\nquestions: `7 max`\nlabel: `45 chars`\nplaceholder: `100 chars`\ntemplate variable: `{action}`\n**resolution**\n`accept` — void case; revoke applicable sanction\n`deny` — reject; enforce 7d resubmission cooldown\n`deny + block` — reject; blacklist appellant\ndependency: `userdms`\nincompatible with `--silent`\nalias: `appeal`',
+        perm: 'Manage Channels'
+    },
+    modrole: {
+        summary: 'set a mod-role',
+        syntax: 'modrole\nmodrole @role\nmodrole off',
+        desc: 'sets a role that okite pings on alerts that need someone now: a compromised account caught by the watchdog, and the save-attachments prompts after a ban.',
+        perm: 'Manage Channels'
+    },
     bancleanup: {
         summary: 'clear a banned user\'s messages once their transcript is built',
         syntax: 'bancleanup\nbancleanup on|off [days]',
