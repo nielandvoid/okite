@@ -43,8 +43,8 @@ module.exports = {
     },
     reply: {
         summary: 'reply to a modmail ticket (anon)',
-        syntax: 'reply <message>\nsreply <message>',
-        desc: 'sends your message to the user of the modmail ticket you are in, with any files attached. `sreply` sends it as the server, with the server\'s name and icon instead of yours. aliases: `r`, `sr`.',
+        syntax: 'reply <message>\nmodreply <message>',
+        desc: 'sends your message to the user of the modmail ticket you are in, with any files attached, as the server with its name and icon. `modreply` sends it with your name and picture instead. aliases: `r`, `mr`.',
         perm: 'Manage Messages'
     },
     close: {
@@ -196,6 +196,12 @@ module.exports = {
         syntax: 'timezone\ntimezone <zone>\ntimezone reset',
         desc: 'sets the server time zone.\ntimes written into text, like the purge preview, are shown in it. discord timestamps follow each reader\'s own zone. <zone> is an offset like `UTC+5:30` or `-4`, or a name like `Asia/Kolkata`. `reset` goes back to the default. alias: `tz`.',
         perm: 'Manage Channels'
+    },
+    perms: {
+        summary: 'configure a role\'s permissions across a category',
+        syntax: '/perms set <category> <role>\n/perms clear <category> <role>',
+        desc: '`set` opens a card where you pick where (the whole category, the category only, or some of its channels) and which permissions to allow or deny. permissions you leave out stay as they are. `clear` removes the role\'s permissions from the category and every channel in it, after you confirm. slash only, since it needs menus.',
+        perm: 'Administrator'
     },
     rule: {
         summary: 'configure server-rules',
