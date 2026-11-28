@@ -53,6 +53,60 @@ module.exports = {
         desc: 'closes the modmail ticket you are in. the user gets the reason by DM unless you add `--silent`. the thread is locked and a transcript goes to the log.',
         perm: 'Manage Messages'
     },
+    whois: {
+        summary: 'member info',
+        syntax: 'whois [user]',
+        desc: 'aggregated user metadata, guild membership, roles, active timeout, boost status, infraction history, mod-notes and modmail tickets.\nresolution: mention / ID\nnon-members: ID only\naliases: `userinfo`, `ui`',
+        perm: 'Manage Messages'
+    },
+    note: {
+        summary: 'add a mod-only note for a user',
+        syntax: 'note @user <text>\nnote @user\nnote remove @user <number>',
+        desc: 'staff-only user annotations. independent of infraction records.\nexposed via `whois`, `note` and modmail. no outbound DM.\nalias: `notes`',
+        perm: 'Manage Messages'
+    },
+    modstats: {
+        summary: 'view mod-stats',
+        syntax: 'modstats [days] [@mod]',
+        desc: 'counts infractions by type, closed modmail tickets and decided appeals per mod over the last 30 days, or the number of days you give. voided infractions do not count.',
+        perm: 'Manage Messages'
+    },
+    serverinfo: {
+        summary: 'view serverinfo',
+        syntax: 'serverinfo',
+        desc: 'owner, creation date, members and how many are online, channels by type, roles, emojis, stickers, boost level, verification level, media filter, 2FA for mods, vanity link and notable features, with the server banner on top. aliases: `si`, `server`, `guildinfo`.',
+        perm: 'none'
+    },
+    roles: {
+        summary: 'list all server roles',
+        syntax: 'roles',
+        desc: 'every role from the top down, with how many members have it, its color and whether it is hoisted, admin, a bot role or the booster role.',
+        perm: 'none'
+    },
+    voice: {
+        summary: 'move members b/w voice channels',
+        syntax: 'move #to-channel [@user | #from-channel]',
+        desc: 'moves one member, everyone in a channel, or everyone in your current voice channel to another voice channel. alias: `move`.',
+        perm: 'Move Members'
+    },
+    joingate: {
+        summary: 'kicks newly-created accounts',
+        syntax: 'joingate\njoingate on|off\njoingate days <1-365>\njoingate action kick|mute|log\njoingate mute <duration>\njoingate noavatar on|off\njoingate allow|unallow @user',
+        desc: 'when someone joins with an account younger than the minimum (7 days by default), okite kicks them with a DM saying when they can come back, mutes them, or only logs it. it can also catch accounts with no profile picture. `allow` lets a specific person through. alias: `gate`.',
+        perm: 'Manage Channels'
+    },
+    lockdown: {
+        summary: 'locks-down every channel',
+        syntax: 'lockdown on [reason] [--quiet]\nlockdown off\nlockdown',
+        desc: 'for raids. stops everyone who is not staff from sending messages, creating threads or posting in every channel @everyone can see, and posts `channel locked.` in each one unless you add `--quiet`. `lockdown off` puts back exactly the permissions each channel had, removes those notes and posts `channel unlocked.`',
+        perm: 'Manage Channels'
+    },
+    role: {
+        summary: 'add / remove / create a role',
+        syntax: 'role add <user> <role> [duration]\nrole remove <user> <role>\nrole create <name> [#color]',
+        desc: 'add / remove / create roles (raw). accepts mention, ID, or exact name; optional duration auto-removes. respects role hierarchy and issuer permissions; recorded in audit log.',
+        perm: 'Manage Roles'
+    },
     slowmode: {
         summary: 'set or revert a channel\'s slowmode',
         syntax: 'slowmode <time> [#channel]\nslowmode revert [#channel]',
