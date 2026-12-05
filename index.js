@@ -602,13 +602,16 @@ function formatDuration(ms) {
     return parts.slice(0, 2).join(' and ') || '0 seconds';
 }
 
+const DURATION_WORD = '(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w)';
+
 function parseDuration(token) {
     const t = String(token ?? '').trim().toLowerCase();
     if (!t) return null;
     if (PERMANENT_WORDS.has(t)) return { permanent: true, ms: null, label: 'Permanent' };
-    if (!/^(?:\d+(?:\.\d+)?[smhdw])+$/.test(t)) return null;
+    const compact = t.replace(/(\d)\s+(?=[a-z])/g, '$1').replace(/(?<=[a-z])\s+(?=\d)/g, '');
+    if (!new RegExp(`^(?:\\d+(?:\\.\\d+)?${DURATION_WORD})+$`).test(compact)) return null;
     let ms = 0;
-    for (const [, n, unit] of t.matchAll(/(\d+(?:\.\d+)?)([smhdw])/g)) ms += Number(n) * DURATION_UNITS[unit];
+    for (const [, n, unit] of compact.matchAll(new RegExp(`(\\d+(?:\\.\\d+)?)${DURATION_WORD}`, 'g'))) ms += Number(n) * DURATION_UNITS[unit[0]];
     return ms >= 1000 ? { permanent: false, ms, label: formatDuration(ms) } : null;
 }
 
@@ -704,6 +707,44 @@ const listify = (text) => text.split('\n').map(line => line.replace(/^(\s*)(?:[\
 const dashBullets = (text) => String(text).replace(/^(\s*)(?:[\u2022\u2013\u2014\u2023\u25AA]\s*|[-*+]\s+)(?=\S)/gm, '$1`-` ');
 const quotedRuleText = (text, max = 500) => clip(listify(plainRuleText(text)), max).split('\n').map(l => (l ? `> ${l}` : '>')).join('\n');
 const stripRulePrefix = (label) => (label ? label.replace(/^rule\s*[\w.]+\s*:\s*/i, '').trim() : label);
+
+const RECENT_CASES = 25;
+const HISTORY_PER_PAGE = 8;
+
+function caseLine(r, labels, { target = false, moderator = false } = {}) {
+    const type = INFRACTION_TYPES[r.action_type] || 'warn';
+    const custom = !r.rule_id || r.rule_id === 'custom';
+    const text = custom ? r.rule_text_snapshot : (r.reason && r.reason !== 'not specified' ? r.reason : stripRulePrefix(labels[r.rule_id]) || r.rule_text_snapshot);
+    const what = [type, r.duration && !/^perm/i.test(r.duration) ? r.duration : null].filter(Boolean).join(' ');
+    const top = [`\`#${r.case_number}\` ${what}`, target ? `<@${r.target_user_id}>` : null, `<t:${unix(r.created_at)}:R>`, r.status === 'voided' ? 'voided' : null].filter(Boolean).join(' / ');
+    const why = `${custom ? '' : `\`${r.rule_id}\` `}${clip(plainText(String(text || 'not specified').replace(/\s+/g, ' ')), 120)}${moderator ? ` / by <@${r.moderator_id}>` : ''}`;
+    return `${top}\n> ${why}`;
+}
+const CASES_PER_PAGE = 10;
+
+function renderRecentCases(guild, rows, labels, page = 0) {
+    const container = containerHeader(new ContainerBuilder(), 'recent cases', guild.iconURL?.({ size: 256 }) || okiteIcon());
+    const pages = Math.max(1, Math.ceil(rows.length / CASES_PER_PAGE));
+    const at = Math.min(Math.max(0, page), pages - 1);
+    const body = rows.slice(at * CASES_PER_PAGE, (at + 1) * CASES_PER_PAGE).map(r => caseLine(r, labels, { target: true })).join('\n');
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(body, 3600)));
+    const components = [container];
+    if (pages > 1) {
+        components.push(new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`casespage:${at - 1}`).setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(at === 0),
+            new ButtonBuilder().setCustomId('casespage:count').setLabel(`${at + 1} / ${pages}`).setStyle(ButtonStyle.Secondary).setDisabled(true),
+            new ButtonBuilder().setCustomId(`casespage:${at + 1}`).setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(at >= pages - 1)
+        ));
+    }
+    return { flags: V2_FLAG | MessageFlags.Ephemeral, components, allowedMentions: { parse: [] } };
+}
+
+async function recentCases(guild) {
+    const { data, error } = await supabase.from('infractions').select('*').eq('guild_id', guild.id).order('case_number', { ascending: false }).limit(RECENT_CASES);
+    if (error) throw error;
+    const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
+    return { rows: data || [], labels };
+}
 
 const INFRACTION_TYPES = { lookup: 'warn', manual: 'warn', ban: 'ban', kick: 'kick', softban: 'softban', mute: 'mute' };
 const NBSP = '\u00A0';
@@ -1498,10 +1539,8 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
     const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
     const names = Object.fromEntries(data.map(r => [r.target_user_id, client.users.cache.get(r.target_user_id)?.username]).filter(([, n]) => n));
     const zone = await getTimezone(guild.id);
-    const pageList = asContainer
-        ? paginateEntries(data.map(r => infractionEntry(r, labels, { showTarget: sub === 'moderator' })))
-        : paginateBlocks(buildInfractionBlocks(data, labels, { showTarget: sub === 'moderator', names, zone }));
-    const pages = pageList.length;
+    const pageList = asContainer ? null : paginateBlocks(buildInfractionBlocks(data, labels, { showTarget: sub === 'moderator', names, zone }));
+    const pages = asContainer ? Math.ceil(data.length / HISTORY_PER_PAGE) : pageList.length;
     const current = Math.min(Math.max(page, 0), pages - 1);
     const sum = summarise(data);
 
@@ -1511,11 +1550,21 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
     let embed = null;
     let container = null;
     if (asContainer) {
-        container = containerHeader(new ContainerBuilder().setAccentColor(COLORS.muted),
-            [`## ${title}`, `**${sub === 'user' ? 'User' : 'Issued by'}:** ${target.username}${target.id ? ` (<@${target.id}>)` : ''}`, stats].join('\n'), target.displayAvatarURL?.() || okiteIcon());
-        container.addSeparatorComponents(divider());
-        addEntries(container, pageList[current], { buttons: true });
-        if (pages > 1) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# page ${current + 1}/${pages}`));
+        const shown = data.slice(current * HISTORY_PER_PAGE, (current + 1) * HISTORY_PER_PAGE);
+        const name = target.globalName && target.username ? `${plainText(target.globalName)} (@${plainText(target.username)})` : plainText(target.username ?? target.id);
+        const head = `${name}\n\`\`\`\n${target.id}\n\`\`\`\n${sub === 'user' ? 'infraction history' : 'infractions issued'}`;
+        container = containerHeader(new ContainerBuilder(), head, target.displayAvatarURL?.({ size: 256 }) || okiteIcon());
+        const facts = [
+            `\`-\` ${data.length} on record / ${sum.active} active / ${sum.voided} voided`,
+            ...(sum.last ? [`\`-\` last <t:${unixTs(sum.last.at)}:R> (\`#${sum.last.number}\`)`] : []),
+            ...(sum.top && !/^custom\b/.test(sum.top) ? [`\`-\` ${sub === 'user' ? 'most broken' : 'most cited'}: ${sum.top.replace(/`/g, '').replace(/\bcustom ×\d+(, )?/g, '').replace(/, $/, '')}`] : [])
+        ];
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(facts.join('\n')));
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(shown.map(r => caseLine(r, labels, { target: sub === 'moderator' })).join('\n'), 3200)));
+        container.addActionRowComponents(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+            .setCustomId('infopen')
+            .setPlaceholder('view a specific infraction')
+            .addOptions(shown.map(r => ({ label: `#${r.case_number} ${INFRACTION_TYPES[r.action_type] || 'warn'}${r.status === 'voided' ? ' (voided)' : ''}`, description: clip(String((!r.rule_id || r.rule_id === 'custom' ? r.rule_text_snapshot : r.reason) || 'not specified').replace(/\s+/g, ' '), 90), value: String(r.case_number) })))));
     } else {
         embed = new EmbedBuilder()
             .setColor(COLORS.muted)
@@ -1526,18 +1575,19 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
     }
 
     const components = [];
+    const navButtons = [];
     if (pages > 1) {
-        components.push(new ActionRowBuilder().addComponents(
+        navButtons.push(
             new ButtonBuilder().setCustomId(`infpage:${sub}:${target.id}:${current - 1}`).setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(current === 0),
+            ...(asContainer ? [new ButtonBuilder().setCustomId(`infpage:count`).setLabel(`${current + 1} / ${pages}`).setStyle(ButtonStyle.Secondary).setDisabled(true)] : []),
             new ButtonBuilder().setCustomId(`infpage:${sub}:${target.id}:${current + 1}`).setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(current >= pages - 1)
-        ));
+        );
     }
     if (otherCount > 0) {
         const other = sub === 'user' ? 'moderator' : 'user';
-        components.push(new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`infpage:${other}:${target.id}:0`).setLabel(`${other === 'moderator' ? 'Issued' : 'Received'} (${otherCount})`).setStyle(ButtonStyle.Secondary)
-        ));
+        navButtons.push(new ButtonBuilder().setCustomId(`infpage:${other}:${target.id}:0`).setLabel(`${other === 'moderator' ? 'Issued' : 'Received'} (${otherCount})`).setStyle(ButtonStyle.Secondary));
     }
+    if (navButtons.length) components.push(new ActionRowBuilder().addComponents(navButtons));
     if (asContainer) return { flags: V2_FLAG, components: [container, ...components], total: data.length };
     return { content: null, embeds: [embed], components, total: data.length };
 }
@@ -2907,6 +2957,14 @@ async function handleInteraction(interaction) {
     const isMod = perms && (perms.has(PermissionFlagsBits.ManageMessages) || perms.has(PermissionFlagsBits.Administrator));
     const isManager = perms && (perms.has(PermissionFlagsBits.ManageChannels) || perms.has(PermissionFlagsBits.Administrator));
 
+    if (interaction.isButton?.() && interaction.customId.startsWith('casespage:')) {
+        if (!isMod) return interaction.reply({ content: 'you need **Manage Messages** to page through cases.', ephemeral: true });
+        if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
+        const recent = await recentCases(interaction.guild).catch(() => null);
+        if (!recent?.rows.length) return interaction.reply({ content: 'could not load the cases.', ephemeral: true });
+        const { flags, ...page } = renderRecentCases(interaction.guild, recent.rows, recent.labels, Number(interaction.customId.split(':')[1]) || 0);
+        return interaction.update(page);
+    }
     if (interaction.isButton?.() && interaction.customId.startsWith('rolespage:')) return interaction.update(await renderRoles(interaction.guild, Number(interaction.customId.split(':')[1]) || 0));
 
     if (interaction.isChatInputCommand()) {
@@ -3588,12 +3646,16 @@ async function handleInteraction(interaction) {
             if (total > limit) return interaction.reply({ content: `those files add up to ${formatSize(total)}, over this server's upload limit of ${formatSize(limit)}.`, ephemeral: true });
             if (files.some(f => !/^(cdn\.discordapp\.com|media\.discordapp\.net)$/.test(new URL(f.url).hostname))) return interaction.reply({ content: 'those attachments are not on discord\'s cdn, so okite won\'t relay them.', ephemeral: true });
             await interaction.deferReply({ ephemeral: true });
+            const wantsPing = /@(everyone|here)\b/.test(content || '');
+            const isAdmin = perms.has(PermissionFlagsBits.Administrator) || interaction.guild.ownerId === interaction.user.id;
+            const canPing = wantsPing && isAdmin && channel.permissionsFor(interaction.guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
+            const pingNote = !wantsPing || canPing ? '' : isAdmin ? ' okite lacks Mention Everyone there, so it went out without the ping.' : ' only admins can ping everyone through okite, so it went out without the ping.';
             let sent;
             try {
                 sent = await channel.send({
                     content: content?.trim() ? content.slice(0, 2000) : undefined,
                     files: files.map(f => ({ attachment: f.url, name: f.name, description: f.description ?? undefined })),
-                    allowedMentions: { parse: [] }
+                    allowedMentions: { parse: canPing ? ['everyone'] : [] }
                 });
             } catch (err) { return interaction.editReply(`couldn't send there: ${err.message}`); }
             logInBackground(interaction.guild, {
@@ -3605,10 +3667,11 @@ async function handleInteraction(interaction) {
                     { name: 'moderator', value: who(interaction.user), inline: true },
                     { name: 'message', value: content ? clip(content, 1000) : '' },
                     { name: 'files', value: files.map(describeAttachment).join('\n') },
+                    { name: 'pinged', value: canPing ? (/@everyone\b/.test(content) ? '@everyone' : '@here') : '' },
                     { name: 'link', value: sent.url }
                 ]
             });
-            return interaction.editReply(`sent in <#${channel.id}>${files.length ? ` with ${files.length} file${files.length === 1 ? '' : 's'}` : ''}: ${sent.url}`);
+            return interaction.editReply(`sent in <#${channel.id}>${files.length ? ` with ${files.length} file${files.length === 1 ? '' : 's'}` : ''}: ${sent.url}${pingNote}`);
         }
 
         if (commandName === 'lock' || commandName === 'unlock') {
@@ -3910,29 +3973,10 @@ async function handleInteraction(interaction) {
             }
 
             if (sub === 'recent') {
-                const { data, error } = await supabase
-                    .from('infractions')
-                    .select('*')
-                    .eq('guild_id', guildId)
-                    .order('case_number', { ascending: false })
-                    .limit(15);
-                if (error) {
-                    console.error('infraction recent error:', error);
-                    return interaction.editReply('failed to fetch infractions.');
-                }
-                if (!data.length) return interaction.editReply('no infractions recorded yet.');
-                const labels = Object.fromEntries((await getServerRules(guildId)).map(r => [r.id, r.label]));
-                const names = Object.fromEntries(data.map(r => [r.target_user_id, client.users.cache.get(r.target_user_id)?.username]).filter(([, n]) => n));
-                const table = renderInfractionBlocks(paginateBlocks(buildInfractionBlocks(data, labels, { showTarget: true, names, zone: await getTimezone(guildId) }))[0]);
-                if (USE_CONTAINERS) {
-                    const shownEntries = paginateEntries(data.map(r => infractionEntry(r, labels, { showTarget: true })), PLAIN_ENTRIES_PER_PAGE)[0];
-                    const container = containerHeader(new ContainerBuilder().setAccentColor(COLORS.danger), `## recent infractions\n-# the latest ${shownEntries.length} in this server`, okiteIcon());
-                    container.addSeparatorComponents(divider());
-                    addEntries(container, shownEntries);
-                    return interaction.editReply({ flags: V2_FLAG, components: [container] });
-                }
-                const embed = new EmbedBuilder().setTitle('recent infractions').setColor(COLORS.danger).setDescription(table);
-                return interaction.editReply({ embeds: [embed] });
+                const recent = await recentCases(interaction.guild).catch(err => { console.error('infraction recent error:', err); return null; });
+                if (!recent) return interaction.editReply('failed to fetch infractions.');
+                if (!recent.rows.length) return interaction.editReply('no infractions recorded yet.');
+                return interaction.editReply(renderRecentCases(interaction.guild, recent.rows, recent.labels));
             }
 
             if (sub === 'add') {
@@ -4250,6 +4294,14 @@ async function handleInteraction(interaction) {
             }
         }
         return interaction.editReply('unknown action.');
+    }
+
+    if (interaction.isStringSelectMenu?.() && interaction.customId === 'infopen') {
+        if (!isMod) return interaction.reply({ content: 'you need **Manage Messages** to use this.', ephemeral: true });
+        if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
+        await interaction.deferReply({ ephemeral: true });
+        const row = await getInfraction(interaction.guildId, Number.parseInt(interaction.values[0], 10));
+        return interaction.editReply(row ? await renderInfractionCard({ guild: interaction.guild, row }) : `infraction #${interaction.values[0]} not found.`);
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('infpage:')) {
@@ -4765,7 +4817,7 @@ const COMMAND_WORDS = {
     kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage',
     userdms: 'userdms', dms: 'userdms', watchdog: 'watchdog', honeypot: 'honeypot', appeals: 'appeals', appeal: 'appeals', modrole: 'modrole', perms: 'perms', role: 'role', roles: 'roles', modmail: 'modmail', mm: 'modmail', reply: 'reply', r: 'reply', sreply: 'sreply', sr: 'sreply', areply: 'sreply', ar: 'sreply', modreply: 'modreply', mr: 'modreply', close: 'close', serverinfo: 'serverinfo', si: 'serverinfo', server: 'serverinfo', guildinfo: 'serverinfo', whois: 'whois', userinfo: 'whois', ui: 'whois', note: 'note', notes: 'note', modstats: 'modstats', voice: 'voice', move: 'voice', joingate: 'joingate', gate: 'joingate', lockdown: 'lockdown', setlog: 'setlog', logchannels: 'logchannels', prefix: 'prefix', autopurge: 'autopurge', autocorrect: 'autocorrect', requirerule: 'requirerule', messagelogs: 'messagelogs', bancleanup: 'bancleanup', timezone: 'timezone', tz: 'timezone',
     audit: 'security-audit', securityaudit: 'security-audit', 'security-audit': 'security-audit', obliterate: 'obliterate',
-    rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', history: 'history',
+    rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
     alias: 'alias', aliases: 'alias'
 };
 const INFRACTION_SUBS = { view: 'view', show: 'view', user: 'user', history: 'user', list: 'user', moderator: 'moderator', mod: 'moderator', recent: 'recent', latest: 'recent', add: 'add', new: 'add', edit: 'edit', void: 'void', delete: 'delete', del: 'delete', remove: 'delete', rm: 'delete', restore: 'restore', unvoid: 'restore' };
@@ -5666,10 +5718,12 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         const first = sub(args[0], INFRACTION_SUBS);
         if (first.error) return fail(first.error);
         if (first.value !== undefined && !looksLikeUser(args[0])) args[0] = first.value;
+        if (/^#?\d{1,7}$/.test(args[0] || '')) args.splice(0, 1, 'view', args[0].replace('#', ''));
         if (looksLikeUser(args[0])) args.unshift('user');
         else if (['history', 'list'].includes(args[0]?.toLowerCase())) args[0] = 'user';
         else if (args[0]?.toLowerCase() === 'view' && looksLikeUser(args[1])) args[0] = 'user';
         else if (!args[0] && replyUser) args.push('user');
+        else if (!args[0]) args.push('recent');
 
         subcommand = args[0]?.toLowerCase();
         if (['view', 'edit', 'void', 'restore', 'delete'].includes(subcommand)) {
@@ -6756,11 +6810,37 @@ async function handleAppealDecision(interaction) {
     }
     const record = await appealStore.get(id);
     if (!record || record.guildId !== interaction.guildId) return interaction.reply({ content: 'that appeal could not be found.', ephemeral: true });
-    if (record.status !== 'pending') return interaction.reply({ content: `that appeal was already ${record.status}.`, ephemeral: true });
+    if (record.status !== 'pending' || appealsDeciding.has(id)) {
+        const stale = record.status !== 'pending' && interaction.message ? await interaction.update(await settledAppeal(interaction.guild, record)).then(() => true).catch(() => false) : false;
+        if (stale) return interaction.followUp({ content: `that appeal was already ${record.status}.`, ephemeral: true }).catch(() => null);
+        return interaction.reply({ content: record.status !== 'pending' ? `that appeal was already ${record.status}.` : 'another mod is deciding that appeal right now.', ephemeral: true });
+    }
     if (step === 'appealdecide' && verdict !== 'accept') {
         const input = new TextInputBuilder().setCustomId('note').setLabel('Note to the user (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500);
         return interaction.showModal(new ModalBuilder().setCustomId(`appealdeny:${verdict}:${id}`).setTitle(verdict === 'block' ? 'Deny + Block' : 'Deny appeal').addComponents(new ActionRowBuilder().addComponents(input)));
     }
+    appealsDeciding.add(id);
+    try {
+        await interaction.deferUpdate();
+        return await decideAppeal(interaction, record, step, verdict);
+    } finally {
+        appealsDeciding.delete(id);
+    }
+}
+
+const appealsDeciding = new Set();
+
+async function settledAppeal(guild, record) {
+    const [user, target] = await Promise.all([
+        client.users.fetch(record.userId).catch(() => null),
+        supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
+    ]);
+    const by = record.decidedBy ? (await client.users.fetch(record.decidedBy).catch(() => null))?.username ?? record.decidedBy : null;
+    const decision = `${record.status}${by ? ` by ${by}` : ''}${record.decisionNote ? ` / note: ${clip(record.decisionNote, 200)}` : ''}`;
+    return renderAppeal({ record, user, target, decision });
+}
+
+async function decideAppeal(interaction, record, step, verdict) {
     const kind = APPEAL_KINDS[record.kind] ? record.kind : 'ban';
     const accepting = verdict === 'accept';
     const blocking = verdict === 'block';
@@ -6798,7 +6878,7 @@ async function handleAppealDecision(interaction) {
     const container = containerHeader(new ContainerBuilder(), dmText, guild.iconURL?.({ extension: 'png', size: 256 }) ?? okiteIcon());
     const dmSent = user ? await user.send({ flags: V2_FLAG, components: [container], allowedMentions: { parse: [] } }).then(() => true).catch(() => false) : false;
     const decision = `${blocking ? 'denied and blocked' : status} by ${interaction.user.username}${dmSent ? '' : ' / could not DM them'}${note ? ` / note: ${clip(note, 200)}` : ''}`;
-    await interaction.update(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(err => console.error('appeal update error:', err.message));
+    await interaction.editReply(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(err => console.error('appeal update error:', err.message));
     logInBackground(guild, {
         title: `${kind === 'warn' ? 'warning' : kind} appeal ${blocking ? 'denied and blocked' : status}${record.caseNumber ? ` / infraction #${record.caseNumber}` : ''}`,
         kind: 'moderation',
@@ -7825,9 +7905,9 @@ async function renderModStats(guild, days, moderator) {
     if (supabase) {
         let from = 0;
         for (let page = 0; page < 10; page++) {
-            const { data, error } = await supabase.from('infractions').select('moderator_id,action_type,status').eq('guild_id', guild.id).gte('created_at', since.toISOString()).range(from, from + 999);
+            const { data, error } = await supabase.from('infractions').select('moderator_id,action_type').eq('guild_id', guild.id).gte('created_at', since.toISOString()).range(from, from + 999);
             if (error || !data?.length) break;
-            for (const row of data) if (row.status !== 'voided') bump(row.moderator_id, INFRACTION_TYPES[row.action_type] || 'warn');
+            for (const row of data) bump(row.moderator_id, INFRACTION_TYPES[row.action_type] || 'warn');
             if (data.length < 1000) break;
             from += 1000;
         }
@@ -7850,7 +7930,7 @@ async function renderModStats(guild, days, moderator) {
         return `\`-\` <@${id}>${id === client.user.id ? ' (automatic)' : ''}: ${s.total}\n> ${kinds}`;
     }).join('\n');
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(body || 'nothing recorded in that window.'));
-    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# infractions (voided ones skipped), closed modmail tickets and decided appeals'));
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# infractions + modmails + appeals'));
     return { flags: V2_FLAG | MessageFlags.Ephemeral, components: [container], allowedMentions: { parse: [] } };
 }
 

@@ -68,7 +68,7 @@ module.exports = {
     modstats: {
         summary: 'how many actions each mod took',
         syntax: 'modstats [days] [@mod]',
-        desc: 'counts infractions by type, closed modmail tickets and decided appeals per mod over the last 30 days, or the number of days you give. voided infractions do not count.',
+        desc: 'counts infractions by type, closed modmail tickets and decided appeals per mod over the last 30 days, or the number of days you give. voided infractions and accepted appeals count too.',
         perm: 'Manage Messages'
     },
     serverinfo: {
@@ -116,7 +116,7 @@ module.exports = {
     sendmessage: {
         summary: 'send a message as okite in a channel',
         syntax: 'sendmessage #channel [message]',
-        desc: 'sends a message as the bot. you need to be able to send messages in that channel yourself. mentions in it do not ping. every use is written to the moderation log. alias: `say`.\nto relay pictures, videos or other files, attach them to your own message (up to 10 with the prefix form, 3 with `/sendmessage`); okite uploads them again in the channel with your text, and the text is optional when there is a file. you need to be able to attach files there yourself, and the total has to fit the server\'s upload limit.',
+        desc: 'sends a message as the bot. you need to be able to send messages in that channel yourself. mentions in it do not ping, except `@everyone` and `@here` when an admin sends it. every use is written to the moderation log. alias: `say`.\nto relay pictures, videos or other files, attach them to your own message (up to 10 with the prefix form, 3 with `/sendmessage`); okite uploads them again in the channel with your text, and the text is optional when there is a file. you need to be able to attach files there yourself, and the total has to fit the server\'s upload limit.',
         perm: 'Manage Messages'
     },
     unmute: {
@@ -157,8 +157,8 @@ module.exports = {
     },
     infraction: {
         summary: 'view and manage recorded infractions',
-        syntax: 'infraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
-        desc: 'views and manages infractions.\neach server numbers its own, from #1. `user` lists what was done to a member, `moderator` lists what a moderator issued, `recent` lists the latest in the server. `void` keeps an infraction on record but stops it counting, `restore` undoes that. `delete` removes one for good after a confirmation, and writes it to the citation-logs first; its number is not reused. aliases: `infractions`, `inf`, `history`.',
+        syntax: 'infraction\ninfraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
+        desc: 'views and manages infractions.\neach server numbers its own, from #1. `user` lists what was done to a member, `moderator` lists what a moderator issued, `recent`, or the command on its own, lists the latest 25 in the server, and a bare number like `!cases 57` opens that one. `void` keeps an infraction on record but stops it counting, `restore` undoes that. `delete` removes one for good after a confirmation, and writes it to the citation-logs first; its number is not reused. aliases: `cases`, `case`, `modlog`, `modlogs`, `infractions`, `inf`, `history`.',
         perm: 'Manage Messages'
     },
     alias: {
