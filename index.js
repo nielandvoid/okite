@@ -2999,6 +2999,7 @@ async function handleInteraction(interaction) {
             if (sub === 'set' && !/^[^\s`@<>]{1,5}$/.test(wanted || '')) {
                 return interaction.reply({ content: 'a prefix is 1 to 5 characters with no spaces, backticks, @, < or >.', ephemeral: true });
             }
+            if ((sub === 'reset' ? defaultPrefix() : wanted) === current) return alreadySet(interaction, `the prefix is already \`${current}\`.`);
             await setPrefix(guildId, sub === 'reset' ? null : wanted);
             const now = await getPrefix(guildId);
             const replied = interaction.reply({ content: `prefix is now \`${now}\`.`, ephemeral: true });
@@ -3021,6 +3022,7 @@ async function handleInteraction(interaction) {
             if (!target || wanted === null || wanted === undefined) {
                 return interaction.reply({ content: `**auto-purge settings**\n**commands**: ${current.commands ? 'on' : 'off'} (delete the prefix command and the bot's reply right after it runs)\n**parent**: ${current.parent ? 'on' : 'off'} (delete the message being cited or infractioned once it is logged)\n**result**: ${current.result ? 'on' : 'off'} (delete the bot's purge result reply a few seconds after a purge)\nchange one with \`/autopurge target:<commands|parent|result> enabled:<true|false>\`.`, ephemeral: true });
             }
+            if (Boolean(current[target]) === wanted) return alreadySet(interaction, `auto-purge **${target}** is already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, target, wanted);
             const replied = interaction.reply({ content: `auto-purge **${target}** is now **${wanted ? 'on' : 'off'}**.`, ephemeral: true });
             logInBackground(interaction.guild, {
@@ -3041,6 +3043,7 @@ async function handleInteraction(interaction) {
             if (wanted === null || wanted === undefined) {
                 return interaction.reply({ content: `autocorrect is **${current ? 'on' : 'off'}**. when on, a mistyped prefix command that can only mean one thing runs anyway (for example \`!infractions view\` or \`!purg 5\`); if it could mean several, okite asks which. only command words are corrected, never users, rules, ids or reasons. change it with \`/autocorrect enabled:true|false\`.`, ephemeral: true });
             }
+            if (Boolean(current) === wanted) return alreadySet(interaction, `autocorrect is already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'correct', wanted);
             const replied = interaction.reply({ content: `autocorrect is now **${wanted ? 'on' : 'off'}**.`, ephemeral: true });
             logInBackground(interaction.guild, {
@@ -3061,6 +3064,7 @@ async function handleInteraction(interaction) {
             if (wanted === null || wanted === undefined) {
                 return interaction.reply({ content: `requiring a rule is **${current ? 'on' : 'off'}**. when on, ban, kick, softban, mute and infraction add need a rule id (or \`custom\` with a reason); when off, a rule is optional and no rule is recorded as custom.`, ephemeral: true });
             }
+            if (Boolean(current) === wanted) return alreadySet(interaction, `requiring a rule is already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'rule', wanted);
             const replied = interaction.reply({ content: `requiring a rule is now **${wanted ? 'on' : 'off'}**.`, ephemeral: true });
             logInBackground(interaction.guild, {
@@ -3086,6 +3090,7 @@ async function handleInteraction(interaction) {
             if (wanted !== null && wanted !== undefined) await setAutoPurge(guildId, 'bancleanup', wanted);
             if (days) await setAutoPurge(guildId, 'bancleanupdays', days);
             const now = await getAutoPurge(guildId);
+            if (now.banCleanup === current.banCleanup && now.banCleanupDays === current.banCleanupDays) return alreadySet(interaction, `already set. ${describe(now.banCleanup, now.banCleanupDays)}`);
             const replied = interaction.reply({ content: describe(now.banCleanup, now.banCleanupDays), ephemeral: true });
             logInBackground(interaction.guild, {
                 title: 'ban cleanup changed',
@@ -3105,6 +3110,7 @@ async function handleInteraction(interaction) {
             if (wanted === null || wanted === undefined) {
                 return interaction.reply({ content: `message logs are **${current ? 'on' : 'off'}**. when on, okite keeps a 72 hour copy of messages so edits and deletes are logged with their text, and ban transcripts are built; when off (the default) nothing is stored and none of that happens.`, ephemeral: true });
             }
+            if (Boolean(current) === wanted) return alreadySet(interaction, `message logs are already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'messagelogs', wanted);
             const replied = interaction.reply({ content: `message logs are now **${wanted ? 'on' : 'off'}**.${wanted ? '' : ' messages already stored are removed within 72 hours.'}`, ephemeral: true });
             logInBackground(interaction.guild, {
@@ -3133,6 +3139,7 @@ async function handleInteraction(interaction) {
             if (showModerator !== null) patch.showModerator = showModerator;
             await setUserDms(guildId, patch);
             const now = await getUserDms(guildId);
+            if (sameSetting(current, now)) return alreadySet(interaction, `already set. ${describeUserDms(now)}`);
             const replied = interaction.reply({ content: describeUserDms(now), ephemeral: true });
             logInBackground(interaction.guild, {
                 title: 'user DMs changed',
@@ -3164,6 +3171,7 @@ async function handleInteraction(interaction) {
             if (muteLength) update.watchdogMute = mute.trim().toLowerCase();
             await setExtras(guildId, update);
             const now = (await getExtras(guildId)).watchdog;
+            if (sameSetting(current, now)) return alreadySet(interaction, channels === null && seconds === null && mute === null ? `watchdog is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeExtras.watchdog(now)}`);
             logInBackground(interaction.guild, {
                 title: 'watchdog changed',
                 kind: 'server',
@@ -3191,6 +3199,7 @@ async function handleInteraction(interaction) {
             if (!off && invite !== null) update.honeypotInvite = invite;
             await setExtras(guildId, update);
             const now = (await getExtras(guildId)).honeypot;
+            if (sameSetting(current, now)) return alreadySet(interaction, `already set. ${describeExtras.honeypot(now)}`);
             const me = interaction.guild.members.me;
             const target = now.channelId ? interaction.guild.channels.cache.get(now.channelId) : null;
             const missing = [];
@@ -3216,6 +3225,7 @@ async function handleInteraction(interaction) {
             const off = options.getBoolean('off') ?? false;
             if (!role && !off) return interaction.reply({ content: describeExtras.modRole(current), ephemeral: true, allowedMentions: { parse: [] } });
             const roleId = off ? null : (typeof role === 'string' ? role : role.id);
+            if (roleId === current) return alreadySet(interaction, `already set. ${describeExtras.modRole(current)}`);
             await setExtras(guildId, { modRoleId: roleId });
             logInBackground(interaction.guild, {
                 title: 'mod role changed',
@@ -3330,6 +3340,7 @@ async function handleInteraction(interaction) {
             }
             await setExtras(guildId, update);
             const now = (await getExtras(guildId)).appeals;
+            if (sameSetting(current, now)) return alreadySet(interaction, `already set. ${describeExtras.appeals(now)}`);
             logInBackground(interaction.guild, {
                 title: 'appeals changed',
                 kind: 'server',
@@ -3353,6 +3364,7 @@ async function handleInteraction(interaction) {
             const reset = /^(reset|default|clear)$/i.test(input.trim());
             const parsed = reset ? { zone: null } : parseTimezone(input);
             if (!parsed) return interaction.reply({ content: `\`${clip(input, 40)}\` is not a time zone. use an offset like \`UTC+5:30\` or \`-4\`, or a name like \`Asia/Kolkata\`.`, ephemeral: true });
+            if ((parsed.zone || DEFAULT_ZONE) === current) return alreadySet(interaction, `the timezone is already **${current}**; ${now()}.`);
             await setAutoPurge(guildId, 'timezone', parsed.zone);
             zone = parsed.zone || DEFAULT_ZONE;
             const replied = interaction.reply({ content: `the timezone is now **${zone}**${reset ? ' (the default)' : ''}; ${now()}.`, ephemeral: true });
@@ -3468,6 +3480,8 @@ async function handleInteraction(interaction) {
                 return interaction.reply({ content: `${channel} is a ${channel.type === 4 ? 'category' : 'channel type'} the bot can't send messages in. pick a text channel.`, ephemeral: true });
             }
             const value = reset ? null : channel.id;
+            const stored = process.env.MONGODB_URI ? (await getCachedGuildConfig(guildId))?.[key] ?? null : config[key] ?? null;
+            if (stored === value) return alreadySet(interaction, reset ? `the ${kind} log channel is already unset.` : `the ${kind} log channel is already <#${channel.id}>.`);
 
             if (process.env.MONGODB_URI) {
                 await Guild.findOneAndUpdate(
@@ -3622,6 +3636,7 @@ async function handleInteraction(interaction) {
                     if (seconds > 21600) return interaction.reply({ content: 'slowmode can be at most 6 hours.', ephemeral: true });
                 }
             }
+            if (seconds === before) return alreadySet(interaction, `slowmode in <#${channel.id}> is already **${seconds ? formatDuration(seconds * 1000) : 'off'}**.`);
             try { await channel.setRateLimitPerUser(seconds, `${interaction.user.tag ?? interaction.user.username}: slowmode ${sub}`); }
             catch (err) { return interaction.reply({ content: `slowmode change failed: ${err.message}`, ephemeral: true }); }
             if (sub === 'revert') slowmodeBefore.delete(channel.id); else slowmodeBefore.set(channel.id, before);
@@ -5866,7 +5881,7 @@ function createPrefixInteraction(message, commandName, subcommand, values) {
         async showModal() { return send('that one needs the slash command.'); },
         async cleanup() {
             clearTimeout(placeholderTimer);
-            if (isReadOnlyCommand(commandName, subcommand, values)) return;
+            if (this.keep || isReadOnlyCommand(commandName, subcommand, values)) return;
             const autoPurge = await getAutoPurge(message.guildId).catch(() => ({ commands: false }));
             if (autoPurge.result && (commandName === 'purge' || commandName === 'mark / purge range')) {
                 const reply = sent;
@@ -6904,6 +6919,13 @@ async function decideAppeal(interaction, record, step, verdict) {
     });
 }
 
+const sameSetting = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function alreadySet(interaction, content) {
+    interaction.keep = true;
+    return interaction.reply({ content, ephemeral: true, allowedMentions: { parse: [] } });
+}
+
 const describeExtras = {
     watchdog: (c) => c.enabled
         ? `watchdog is on: the same message (with a link, a file, or 20+ characters) in ${c.channels} channels within ${c.seconds}s gets the account timed out for ${c.mute} and the copies deleted.`
@@ -7754,6 +7776,7 @@ async function runModmailCommand(interaction, { isMod, isManager }) {
         }
         await setExtras(guild.id, update);
         const now = (await getExtras(guild.id)).modmail;
+        if (sameSetting(settings, now)) return alreadySet(interaction, `already set. ${describeModmail(now)}`);
         logInBackground(guild, {
             title: 'modmail changed',
             kind: 'server',
@@ -8068,6 +8091,7 @@ async function runJoinGateCommand(interaction) {
     }
     await setExtras(guild.id, update);
     const now = (await getExtras(guild.id)).joinGate;
+    if (sameSetting(current, now)) return alreadySet(interaction, [days, action, mute, noAvatar, allow, unallow].every(v => v === null || v === undefined) ? `the join gate is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeJoinGate(now)}`);
     const summary = (g) => (g.enabled ? `on / ${g.days}d / ${g.action}${g.noAvatar ? ' / no avatar' : ''}` : 'off');
     logInBackground(guild, {
         title: 'join gate changed',
