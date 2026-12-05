@@ -711,22 +711,32 @@ const stripRulePrefix = (label) => (label ? label.replace(/^rule\s*[\w.]+\s*:\s*
 const RECENT_CASES = 25;
 const HISTORY_PER_PAGE = 8;
 
-function caseLine(r, labels, { target = false, moderator = false } = {}) {
+async function userNames(guild, ids) {
+    const unique = [...new Set(ids.filter(Boolean))];
+    const shown = await Promise.all(unique.map(async (id) => {
+        if (guild.members.cache.has(id) || await guild.members.fetch(id).catch(() => null)) return `<@${id}>`;
+        const user = await client.users.fetch(id).catch(() => null);
+        return user ? `@${plainText(user.username)} (left)` : `\`${id}\` (deleted)`;
+    }));
+    return Object.fromEntries(unique.map((id, i) => [id, shown[i]]));
+}
+
+function caseLine(r, labels, { target = false, moderator = false, names = {} } = {}) {
     const type = INFRACTION_TYPES[r.action_type] || 'warn';
     const custom = !r.rule_id || r.rule_id === 'custom';
     const text = custom ? r.rule_text_snapshot : (r.reason && r.reason !== 'not specified' ? r.reason : stripRulePrefix(labels[r.rule_id]) || r.rule_text_snapshot);
     const what = [type, r.duration && !/^perm/i.test(r.duration) ? r.duration : null].filter(Boolean).join(' ');
-    const top = [`\`#${r.case_number}\` ${what}`, target ? `<@${r.target_user_id}>` : null, `<t:${unix(r.created_at)}:R>`, r.status === 'voided' ? 'voided' : null].filter(Boolean).join(' / ');
+    const top = [`\`#${r.case_number}\` ${what}`, target ? (names[r.target_user_id] ?? `<@${r.target_user_id}>`) : null, `<t:${unix(r.created_at)}:R>`, r.status === 'voided' ? 'voided' : null].filter(Boolean).join(' / ');
     const why = `${custom ? '' : `\`${r.rule_id}\` `}${clip(plainText(String(text || 'not specified').replace(/\s+/g, ' ')), 120)}${moderator ? ` / by <@${r.moderator_id}>` : ''}`;
     return `${top}\n> ${why}`;
 }
 const CASES_PER_PAGE = 10;
 
-function renderRecentCases(guild, rows, labels, page = 0) {
+function renderRecentCases(guild, rows, labels, page = 0, names = {}) {
     const container = containerHeader(new ContainerBuilder(), 'recent cases', guild.iconURL?.({ size: 256 }) || okiteIcon());
     const pages = Math.max(1, Math.ceil(rows.length / CASES_PER_PAGE));
     const at = Math.min(Math.max(0, page), pages - 1);
-    const body = rows.slice(at * CASES_PER_PAGE, (at + 1) * CASES_PER_PAGE).map(r => caseLine(r, labels, { target: true })).join('\n');
+    const body = rows.slice(at * CASES_PER_PAGE, (at + 1) * CASES_PER_PAGE).map(r => caseLine(r, labels, { target: true, names })).join('\n');
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(body, 3600)));
     const components = [container];
     if (pages > 1) {
@@ -743,7 +753,8 @@ async function recentCases(guild) {
     const { data, error } = await supabase.from('infractions').select('*').eq('guild_id', guild.id).order('case_number', { ascending: false }).limit(RECENT_CASES);
     if (error) throw error;
     const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
-    return { rows: data || [], labels };
+    const rows = data || [];
+    return { rows, labels, names: await userNames(guild, rows.map(r => r.target_user_id)) };
 }
 
 const INFRACTION_TYPES = { lookup: 'warn', manual: 'warn', ban: 'ban', kick: 'kick', softban: 'softban', mute: 'mute' };
@@ -1560,7 +1571,8 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
             ...(sum.top && !/^custom\b/.test(sum.top) ? [`\`-\` ${sub === 'user' ? 'most broken' : 'most cited'}: ${sum.top.replace(/`/g, '').replace(/\bcustom ×\d+(, )?/g, '').replace(/, $/, '')}`] : [])
         ];
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(facts.join('\n')));
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(shown.map(r => caseLine(r, labels, { target: sub === 'moderator' })).join('\n'), 3200)));
+        const shownNames = sub === 'moderator' ? await userNames(guild, shown.map(r => r.target_user_id)) : {};
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(shown.map(r => caseLine(r, labels, { target: sub === 'moderator', names: shownNames })).join('\n'), 3200)));
         container.addActionRowComponents(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
             .setCustomId('infopen')
             .setPlaceholder('view a specific infraction')
@@ -2962,7 +2974,7 @@ async function handleInteraction(interaction) {
         if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
         const recent = await recentCases(interaction.guild).catch(() => null);
         if (!recent?.rows.length) return interaction.reply({ content: 'could not load the cases.', ephemeral: true });
-        const { flags, ...page } = renderRecentCases(interaction.guild, recent.rows, recent.labels, Number(interaction.customId.split(':')[1]) || 0);
+        const { flags, ...page } = renderRecentCases(interaction.guild, recent.rows, recent.labels, Number(interaction.customId.split(':')[1]) || 0, recent.names);
         return interaction.update(page);
     }
     if (interaction.isButton?.() && interaction.customId.startsWith('rolespage:')) return interaction.update(await renderRoles(interaction.guild, Number(interaction.customId.split(':')[1]) || 0));
@@ -3976,7 +3988,7 @@ async function handleInteraction(interaction) {
                 const recent = await recentCases(interaction.guild).catch(err => { console.error('infraction recent error:', err); return null; });
                 if (!recent) return interaction.editReply('failed to fetch infractions.');
                 if (!recent.rows.length) return interaction.editReply('no infractions recorded yet.');
-                return interaction.editReply(renderRecentCases(interaction.guild, recent.rows, recent.labels));
+                return interaction.editReply(renderRecentCases(interaction.guild, recent.rows, recent.labels, 0, recent.names));
             }
 
             if (sub === 'add') {
