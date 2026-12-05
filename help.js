@@ -68,7 +68,7 @@ module.exports = {
     modstats: {
         summary: 'view mod-stats',
         syntax: 'modstats [days] [@mod]',
-        desc: 'counts infractions by type, closed modmail tickets and decided appeals per mod over the last 30 days, or the number of days you give. voided infractions do not count.',
+        desc: 'counts infractions by type, closed modmail tickets and decided appeals per mod over the last 30 days, or the number of days you give. voided infractions and accepted appeals count too.',
         perm: 'Manage Messages'
     },
     serverinfo: {
@@ -116,7 +116,7 @@ module.exports = {
     sendmessage: {
         summary: 'send message as okite',
         syntax: 'sendmessage #channel [message]',
-        desc: 'post a message as the bot.\nattachment limit: `10` (prefix) / `3` (slash)\nmentions: disabled\naudit logging: mandatory\nalias: `say`',
+        desc: 'post a message as the bot.\nattachment limit: `10` (prefix) / `3` (slash)\nmentions: admins can ping `@everyone` and `@here` only\naudit logging: mandatory\nalias: `say`',
         perm: 'Manage Messages'
     },
     unmute: {
@@ -157,8 +157,8 @@ module.exports = {
     },
     infraction: {
         summary: 'lists users\' infractions',
-        syntax: 'infraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
-        desc: 'guild-scoped infraction index. case IDs are sequential and non-reusable.\n`view` — case lookup\n`user` — target history\n`moderator` — issuer history\n`recent` — latest 25 records\n`add` — manual entry\n`edit` — amend reason\n`void` — invalidate without deletion\n`restore` — reinstate voided record\n`delete` — irreversible deletion; logged prior to execution\naliases: `infractions`, `inf`, `history`',
+        syntax: 'infraction\ninfraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
+        desc: 'guild-scoped infraction index. case IDs are sequential and non-reusable.\n`view` — case lookup\n`user` — target history\n`moderator` — issuer history\n`recent` — latest 25 records\n`add` — manual entry\n`edit` — amend reason\n`void` — invalidate without deletion\n`restore` — reinstate voided record\n`delete` — irreversible deletion; logged prior to execution\naliases: `cases`, `case`, `modlog`, `modlogs`, `infractions`, `inf`, `history`',
         perm: 'Manage Messages'
     },
     alias: {
