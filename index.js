@@ -91,6 +91,7 @@ const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY)
 
 const rules = require('./rules.json')
 const fs = require('fs');
+const { AsyncLocalStorage } = require('node:async_hooks');
 let config = require('./config.json');
 
 const nodePath = require('path');
@@ -173,6 +174,37 @@ async function getLogChannel(guild, kind = 'general') {
 
 function logInBackground(guild, payload) {
     sendLog(guild, payload).catch(err => console.error('log write error:', err));
+}
+
+const actionScope = new AsyncLocalStorage();
+const markActed = () => {
+    const scope = actionScope.getStore();
+    if (scope) scope.acted = true;
+};
+
+const pick = (list) => list[Math.floor(Math.random() * list.length)];
+const QUIPS = {
+    okite: ['no', 'i love myself', 'nice try.', 'don\'t you dare.', 'touch me and you\'re dead.', 'die'],
+    self: ['are you okay', 'go sleep', 'therapy\'s cheaper', 'we\'ve talked about this.'],
+    outranked: ['know your place, peasant.', 'step aside, intern', 'you? really?', 'too bad', 'embarrassing.'],
+    owner: ['i need this job.', 'absolutely not.', 'i like my role where it is', 'kneel.'],
+    aboveOkite: ['move my role up', 'give me a ladder', 'i\'m not paid enough for that']
+};
+const selfReply = () => pick(QUIPS.okite);
+
+async function infractionGuard(interaction, row) {
+    if (row.target_user_id === interaction.user.id && interaction.guild?.ownerId !== interaction.user.id) return pick(QUIPS.self);
+    return outranked(interaction, row.target_user_id);
+}
+
+async function outranked(interaction, userId) {
+    const guild = interaction.guild;
+    if (!guild || guild.ownerId === interaction.user.id || userId === interaction.user.id) return null;
+    if (userId === guild.ownerId) return pick(QUIPS.owner);
+    const member = await guild.members.fetch(userId).catch(() => null);
+    const mine = interaction.member?.roles?.highest;
+    if (!member || !mine) return null;
+    return mine.comparePositionTo(member.roles.highest) <= 0 ? pick(QUIPS.outranked) : null;
 }
 
 const sentenceCase = (text) => (text ? (text.charAt(0).toUpperCase() + text.slice(1)).replace(/\bids\b/gi, 'IDs').replace(/\bid\b/gi, 'ID') : text);
@@ -393,6 +425,7 @@ function logButtons(fields, jumpUrl) {
 }
 
 async function sendLog(guild, entry) {
+    markActed();
     const { file, kind = 'general' } = entry;
     const logChannel = await getLogChannel(guild, kind).catch(err => {
         console.error('log channel lookup error:', err);
@@ -886,6 +919,8 @@ function paginateBlocks(blocks) {
 async function editInfractionReason(interaction, id, reason) {
     const row = await getInfraction(interaction.guildId, id);
     if (!row) return interaction.editReply(`infraction #${id} not found.`);
+    const blocked = await infractionGuard(interaction, row);
+    if (blocked) return interaction.editReply(blocked);
 
     const ruleAligned = row.rule_id && row.rule_id !== 'custom';
     let { error } = await supabase.from('infractions').update(ruleAligned ? { reason } : { rule_text_snapshot: reason }).eq('id', row.id);
@@ -913,6 +948,8 @@ async function deleteInfraction(interaction, id) {
     const { guild, guildId } = interaction;
     const row = await getInfraction(guildId, id);
     if (!row) return interaction.editReply(`infraction #${id} not found.`);
+    const blocked = await infractionGuard(interaction, row);
+    if (blocked) return interaction.editReply(blocked);
 
     const type = INFRACTION_TYPES[row.action_type] || 'warn';
     const custom = !row.rule_id || row.rule_id === 'custom';
@@ -975,6 +1012,8 @@ async function deleteInfraction(interaction, id) {
 async function setInfractionVoid(interaction, id, voiding, reason) {
     const row = await getInfraction(interaction.guildId, id);
     if (!row) return interaction.editReply(`infraction #${id} not found.`);
+    const blocked = await infractionGuard(interaction, row);
+    if (blocked) return interaction.editReply(blocked);
     if (voiding === (row.status === 'voided')) {
         return interaction.editReply(`infraction #${id} is already ${voiding ? 'voided' : 'active'}.`);
     }
@@ -1171,7 +1210,8 @@ const banOf = (guild, userId) => guild.bans.fetch({ user: userId, force: true })
 async function runModAction(interaction, kind) {
     const { options, guild, guildId } = interaction;
     const target = options.getUser('user');
-    if (target.id === interaction.user.id || target.id === client.user.id) return interaction.editReply(`you can't ${kind} that user.`);
+    if (target.id === client.user.id) return interaction.editReply(selfReply());
+    if (target.id === interaction.user.id) return interaction.editReply(pick(QUIPS.self));
 
     if (kind === 'unban') {
         const reason = options.getString('reason') || 'not specified';
@@ -1199,16 +1239,15 @@ async function runModAction(interaction, kind) {
     if ((kind === 'kick' || kind === 'mute') && !member) return interaction.editReply('that user isn\'t in this server.');
     if (member && kind !== 'unmute') {
         const manageable = kind === 'kick' ? member.kickable : kind === 'mute' ? member.moderatable : member.bannable;
-        if (!manageable) return interaction.editReply(`okite can't ${kind} that user (their top role is above okite's, or they own the server).`);
-        if (guild.ownerId !== interaction.user.id && interaction.member.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
-            return interaction.editReply('their top role is as high as yours or higher.');
-        }
+        const rank = await outranked(interaction, target.id);
+        if (rank) return interaction.editReply(rank);
+        if (!manageable) return interaction.editReply(pick(QUIPS.aboveOkite));
     }
 
     const durationInput = kind === 'mute' ? options.getString('duration') : null;
     const duration = durationInput ? parseDuration(durationInput) : { permanent: true, ms: null, label: 'Permanent' };
     if (!duration) return interaction.editReply(BAD_DURATION);
-    if (!duration.permanent && duration.ms < 10000) return interaction.editReply('a mute needs to be at least 10 seconds.');
+    if (!duration.permanent && duration.ms < 10000) return interaction.editReply('at least 10 seconds. give them time to reflect.');
 
     if (kind === 'softban' && await banOf(guild, target.id)) return interaction.editReply(`**${target.username}** is already banned, and a softban would lift that ban. use /unban if that is what you want.`);
 
@@ -3263,6 +3302,7 @@ async function handleInteraction(interaction) {
                     permissions: [],
                     reason: auditReason()
                 });
+                markActed();
                 return interaction.reply({ content: `created <@&${role.id}>. it has no permissions and sits at the bottom of the role list.`, ephemeral: true, allowedMentions: { parse: [] } });
             }
 
@@ -3293,14 +3333,16 @@ async function handleInteraction(interaction) {
                 if (has && !length) return interaction.reply({ content: `<@${member.id}> already has <@&${role.id}>.`, ephemeral: true, allowedMentions: { parse: [] } });
                 if (!has) await member.roles.add(role, auditReason(length ? `${reason ? `${reason} ` : ''}(for ${length.label})` : reason));
                 for (const row of timed) await tempRoleStore.remove(row._id);
-                if (!length) return interaction.reply({ content: `gave <@&${role.id}> to <@${member.id}>.`, ephemeral: true, allowedMentions: { parse: [] } });
+                if (!length) { markActed(); return interaction.reply({ content: `gave <@&${role.id}> to <@${member.id}>.`, ephemeral: true, allowedMentions: { parse: [] } }); }
                 const expiresAt = new Date(Date.now() + length.ms);
                 await tempRoleStore.create({ guildId, userId: member.id, roleId: role.id, addedBy: interaction.user.id, duration: length.label, expiresAt });
+                markActed();
                 return interaction.reply({ content: `${has ? 'they already had' : 'gave'} <@&${role.id}>${has ? '' : ` to <@${member.id}>`}. okite takes it away <t:${Math.floor(expiresAt.getTime() / 1000)}:R>.`, ephemeral: true, allowedMentions: { parse: [] } });
             }
             if (!has) return interaction.reply({ content: `<@${member.id}> doesn't have <@&${role.id}>.`, ephemeral: true, allowedMentions: { parse: [] } });
             for (const row of timed) await tempRoleStore.remove(row._id);
             await member.roles.remove(role, auditReason(reason));
+            markActed();
             return interaction.reply({ content: `took <@&${role.id}> from <@${member.id}>.`, ephemeral: true, allowedMentions: { parse: [] } });
         }
 
@@ -3839,9 +3881,10 @@ async function handleInteraction(interaction) {
             const durationInput = options.getString('duration');
             const banDuration = durationInput ? parseDuration(durationInput) : null;
             if (durationInput && !banDuration) return interaction.editReply(BAD_DURATION);
-            if (target.id === interaction.user.id || target.id === client.user.id) {
-                return interaction.editReply('you can\'t ban that user.');
-            }
+            if (target.id === client.user.id) return interaction.editReply(selfReply());
+            if (target.id === interaction.user.id) return interaction.editReply(pick(QUIPS.self));
+            const banRank = await outranked(interaction, target.id);
+            if (banRank) return interaction.editReply(banRank);
             const [resolved, member, alreadyBanned] = await Promise.all([
                 resolveRuleFields(guildId, options.getString('rule'), options.getString('reason') || (options.getString('rule') ? null : 'no reason given')),
                 interaction.guild.members.fetch(target.id).catch(() => null),
@@ -3850,7 +3893,7 @@ async function handleInteraction(interaction) {
             if (resolved.error) return interaction.editReply(resolved.error);
             const reason = resolved.reason;
             if (member) {
-                if (!member.bannable) return interaction.editReply('okite can\'t ban that user (their top role is above okite\'s, or they own the server).');
+                if (!member.bannable) return interaction.editReply(pick(QUIPS.aboveOkite));
                 if (interaction.guild.ownerId !== interaction.user.id && interaction.member.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
                     return interaction.editReply('their top role is as high as yours or higher.');
                 }
@@ -3958,7 +4001,9 @@ async function handleInteraction(interaction) {
                 return interaction.reply({ content: 'you need **Manage Messages** to use this command.', ephemeral: true });
             }
             const target = options.getUser('user');
-            if (target.id === client.user.id) return interaction.reply({ content: 'okite will not purge its own messages.', ephemeral: true });
+            if (target.id === client.user.id) return interaction.reply({ content: selfReply(), ephemeral: true });
+            const purgeRank = await outranked(interaction, target.id);
+            if (purgeRank) return interaction.reply({ content: purgeRank, ephemeral: true });
             if (userPurgeRuns.has(guildId)) return interaction.reply({ content: 'a user purge is already running in this server.', ephemeral: true });
             return runUserPurge(interaction, target);
         }
@@ -4010,7 +4055,11 @@ async function handleInteraction(interaction) {
                 const target = options.getUser('user');
                 const reasonText = options.getString('reason') || 'not specified';
                 const ruleInput = options.getString('rule');
+                if (target.id === client.user.id) return interaction.editReply(selfReply());
+                if (target.id === interaction.user.id) return interaction.editReply(pick(QUIPS.self));
                 if (target.bot) return interaction.editReply('can\'t record an infraction against a bot.');
+                const warnRank = await outranked(interaction, target.id);
+                if (warnRank) return interaction.editReply(warnRank);
 
                 const durationInput = options.getString('duration');
                 const parsedDuration = durationInput ? parseDuration(durationInput) : null;
@@ -4494,6 +4543,9 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
             if (!targetMessage) {
                 return interaction.editReply(`original message not found.`);
             }
+            if (targetMessage.author.id === client.user.id) return interaction.editReply(selfReply());
+            const citeRank = await outranked(interaction, targetMessage.author.id);
+            if (citeRank) return interaction.editReply(citeRank);
 
             const fileInfo = Array.from(targetMessage.attachments.values()).map(describeAttachment);
 
@@ -5881,7 +5933,7 @@ function createPrefixInteraction(message, commandName, subcommand, values) {
         async showModal() { return send('that one needs the slash command.'); },
         async cleanup() {
             clearTimeout(placeholderTimer);
-            if (this.keep || isReadOnlyCommand(commandName, subcommand, values)) return;
+            if (this.keep || !actionScope.getStore()?.acted || isReadOnlyCommand(commandName, subcommand, values)) return;
             const autoPurge = await getAutoPurge(message.guildId).catch(() => ({ commands: false }));
             if (autoPurge.result && (commandName === 'purge' || commandName === 'mark / purge range')) {
                 const reply = sent;
@@ -5903,7 +5955,7 @@ async function getServerRules(guildId) {
 
 async function handlePrefixMessage(message) {
     try {
-        await runPrefixMessage(message);
+        await actionScope.run({ acted: false }, () => runPrefixMessage(message));
     } catch (err) {
         console.error('prefix command error:', err);
         const perms = message.member?.permissions;

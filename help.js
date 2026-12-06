@@ -188,7 +188,7 @@ module.exports = {
     autopurge: {
         summary: 'show or change the auto-purges',
         syntax: 'autopurge\nautopurge commands on|off\nautopurge parent on|off\nautopurge result on|off',
-        desc: 'auto-deletes after use.\nthree per-server switches. `commands` deletes the command and its reply once it has run, except for commands that only show information. `parent` deletes the cited message once it has been logged. `result` deletes only the bot\'s "purged N messages." reply, about 5 seconds after a `!purge`, and works on its own.',
+        desc: 'auto-deletes after use.\nthree per-server switches. `commands` deletes the command and its reply once it has done something. refusals, errors and commands that only show information stay. `parent` deletes the cited message once it has been logged. `result` deletes only the bot\'s "purged N messages." reply, about 5 seconds after a `!purge`, and works on its own.',
         perm: 'Manage Channels'
     },
     autocorrect: {
