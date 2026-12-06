@@ -8529,6 +8529,7 @@ const EXTRA_COMMANDS = ['serverinfo', 'modmail', 'roles', 'voice', 'joingate', '
 
 const greeted = new Map();
 const GREET_COOLDOWN_MS = 5000;
+const GREETING = /^(?:(?:h+i+)+|(?:h+e+y+)+|he+y+a+|hi+y+a+|h+e+l+o+|ha+l+o+|y+o+|su+p+|wa+s+u+p+|wh?a+t+s+u+p+|ho+w+d+y+|ho+l+a+|na+ma+s+te+|o+i+|gm+|ello+)(?![a-z0-9])/i;
 
 async function greet(message) {
     const me = client.user?.id;
@@ -8537,7 +8538,7 @@ async function greet(message) {
     const lead = text.match(new RegExp(`^<@!?${me}>\\s*`));
     const rest = lead ? text.slice(lead[0].length) : text;
     const replyToMe = Boolean(message.reference?.messageId) && message.mentions?.repliedUser?.id === me;
-    const sayHi = /^hi+\b/i.test(rest) && (lead || replyToMe);
+    const sayHi = GREETING.test(rest) && (lead || replyToMe);
     const bare = lead && !rest;
     if (!sayHi && !bare) return false;
     const last = greeted.get(message.author.id) ?? 0;
