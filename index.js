@@ -8527,6 +8527,28 @@ async function runExtraCommand(interaction, { isMod, isManager }) {
 
 const EXTRA_COMMANDS = ['serverinfo', 'modmail', 'roles', 'voice', 'joingate', 'lockdown', 'whois', 'note', 'modstats', 'perms'];
 
+const greeted = new Map();
+const GREET_COOLDOWN_MS = 5000;
+
+async function greet(message) {
+    const me = client.user?.id;
+    if (!me) return false;
+    const text = String(message.content || '').trim();
+    const lead = text.match(new RegExp(`^<@!?${me}>\\s*`));
+    const rest = lead ? text.slice(lead[0].length) : text;
+    const replyToMe = Boolean(message.reference?.messageId) && message.mentions?.repliedUser?.id === me;
+    const sayHi = /^hi+\b/i.test(rest) && (lead || replyToMe);
+    const bare = lead && !rest;
+    if (!sayHi && !bare) return false;
+    const last = greeted.get(message.author.id) ?? 0;
+    if (Date.now() - last < GREET_COOLDOWN_MS) return true;
+    greeted.set(message.author.id, Date.now());
+    setTimeout(() => greeted.delete(message.author.id), GREET_COOLDOWN_MS).unref();
+    const prefix = await getPrefix(message.guildId).catch(() => defaultPrefix());
+    await message.reply({ content: bare ? `hi lol\n-# \`${prefix}help\` or \`/help\` btw` : 'hi lol', allowedMentions: { parse: [], repliedUser: false } });
+    return true;
+}
+
 client.on(Events.MessageCreate, safe(async (message) => {
     if (!message.guild) {
         if (!message.author?.bot && message.author?.id !== client.user.id) await handleModmailDm(message);
@@ -8542,6 +8564,7 @@ client.on(Events.MessageCreate, safe(async (message) => {
             || await checkCompromised(message).catch(err => { console.error('watchdog error:', err.message); return false; });
         if (handled) return;
     }
+    if (await greet(message).catch(err => { console.error('greeting error:', err.message); return false; })) return;
     if (!process.env.TRACE_PREFIX) return handlePrefixMessage(message);
     const received = Date.now();
     await handlePrefixMessage(message);
