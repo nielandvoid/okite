@@ -744,14 +744,33 @@ const stripRulePrefix = (label) => (label ? label.replace(/^rule\s*[\w.]+\s*:\s*
 const RECENT_CASES = 25;
 const HISTORY_PER_PAGE = 8;
 
+const shownNames = new Map();
+const SHOWN_NAME_TTL_MS = 10 * 60 * 1000;
+
 async function userNames(guild, ids) {
     const unique = [...new Set(ids.filter(Boolean))];
-    const shown = await Promise.all(unique.map(async (id) => {
-        if (guild.members.cache.has(id) || await guild.members.fetch(id).catch(() => null)) return `<@${id}>`;
-        const user = await client.users.fetch(id).catch(() => null);
-        return user ? `@${plainText(user.username)} (left)` : `\`${id}\` (deleted)`;
-    }));
-    return Object.fromEntries(unique.map((id, i) => [id, shown[i]]));
+    const names = {};
+    const unknown = [];
+    for (const id of unique) {
+        const hit = shownNames.get(`${guild.id}:${id}`);
+        if (hit && Date.now() - hit.at < SHOWN_NAME_TTL_MS) names[id] = hit.text;
+        else if (guild.members.cache.has(id)) names[id] = `<@${id}>`;
+        else unknown.push(id);
+    }
+    if (unknown.length) {
+        const found = await guild.members.fetch({ user: unknown, time: 5000 }).catch(() => null);
+        await Promise.all(unknown.map(async (id) => {
+            const here = found ? found.has(id) : Boolean(await guild.members.fetch(id).catch(() => null));
+            if (here) {
+                names[id] = `<@${id}>`;
+            } else {
+                const user = await client.users.fetch(id).catch(() => null);
+                names[id] = user ? `@${plainText(user.username)} (left)` : `\`${id}\` (deleted)`;
+            }
+            shownNames.set(`${guild.id}:${id}`, { text: names[id], at: Date.now() });
+        }));
+    }
+    return names;
 }
 
 function caseLine(r, labels, { target = false, moderator = false, names = {} } = {}) {
@@ -782,12 +801,13 @@ function renderRecentCases(guild, rows, labels, page = 0, names = {}) {
     return { flags: V2_FLAG | MessageFlags.Ephemeral, components, allowedMentions: { parse: [] } };
 }
 
-async function recentCases(guild) {
+async function recentCases(guild, page = 0) {
     const { data, error } = await supabase.from('infractions').select('*').eq('guild_id', guild.id).order('case_number', { ascending: false }).limit(RECENT_CASES);
     if (error) throw error;
     const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
     const rows = data || [];
-    return { rows, labels, names: await userNames(guild, rows.map(r => r.target_user_id)) };
+    const at = Math.min(Math.max(0, page), Math.max(0, Math.ceil(rows.length / CASES_PER_PAGE) - 1));
+    return { rows, labels, names: await userNames(guild, rows.slice(at * CASES_PER_PAGE, (at + 1) * CASES_PER_PAGE).map(r => r.target_user_id)) };
 }
 
 const INFRACTION_TYPES = { lookup: 'warn', manual: 'warn', ban: 'ban', kick: 'kick', softban: 'softban', mute: 'mute' };
@@ -2884,15 +2904,22 @@ async function fetchRangeMessages(channel, startId, endId) {
 }
 
 const STATUSES = [
-    '#aura 💯💯',
     'cooked. you? also cooked.',
-    'DON\'T REACT.',
     'ban roulette',
     'mods are sleeping btw',
     'rules are a social construct (rule 4)',
     'a fight i did not start',
     'you type a paragraph then delete it',
-    '(btw you\'re hilarious)'
+    '(btw you\'re hilarious)',
+    'be normal challenge',
+    'everyone\'s on thin ice',
+    'you thought',
+    'i\'ve seen your search history',
+    'touch grass (not you, you\'re fine)',
+    'you\'re beautiful',
+    'drink water',
+    'im in your walls',
+    'free nitro (real) (no clickbait)'
 ];
 
 let lastStatus = -1;
@@ -3011,10 +3038,12 @@ async function handleInteraction(interaction) {
     if (interaction.isButton?.() && interaction.customId.startsWith('casespage:')) {
         if (!isMod) return interaction.reply({ content: 'you need **Manage Messages** to page through cases.', ephemeral: true });
         if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
-        const recent = await recentCases(interaction.guild).catch(() => null);
-        if (!recent?.rows.length) return interaction.reply({ content: 'could not load the cases.', ephemeral: true });
-        const { flags, ...page } = renderRecentCases(interaction.guild, recent.rows, recent.labels, Number(interaction.customId.split(':')[1]) || 0, recent.names);
-        return interaction.update(page);
+        await interaction.deferUpdate().catch(() => null);
+        const wanted = Number(interaction.customId.split(':')[1]) || 0;
+        const recent = await recentCases(interaction.guild, wanted).catch(() => null);
+        if (!recent?.rows.length) return interaction.followUp({ content: 'could not load the cases.', ephemeral: true }).catch(() => null);
+        const { flags, ...page } = renderRecentCases(interaction.guild, recent.rows, recent.labels, wanted, recent.names);
+        return interaction.editReply(page).catch(err => console.error('cases page error:', err.message));
     }
     if (interaction.isButton?.() && interaction.customId.startsWith('rolespage:')) return interaction.update(await renderRoles(interaction.guild, Number(interaction.customId.split(':')[1]) || 0));
 
@@ -4383,13 +4412,14 @@ async function handleInteraction(interaction) {
     if (interaction.isButton() && interaction.customId.startsWith('infpage:')) {
         const [, sub, targetId, page] = interaction.customId.split(':');
         if (!supabase) return interaction.update({ content: 'infractions aren\'t configured on this instance.', embeds: [], components: [] });
+        await interaction.deferUpdate().catch(() => null);
         const target = await client.users.fetch(targetId).catch(() => ({ id: targetId, username: targetId }));
         const payload = await renderInfractionList({ guild: interaction.guild, sub, target, page: Number.parseInt(page, 10) || 0 });
         try {
-            return await interaction.update(asMessage(payload));
+            return await interaction.editReply(asMessage(payload));
         } catch (err) {
             console.error('history page update error:', err.message);
-            return interaction.reply({ ...asMessage(payload), ephemeral: true });
+            return interaction.followUp({ ...asMessage(payload), ephemeral: true }).catch(() => null);
         }
     }
 
