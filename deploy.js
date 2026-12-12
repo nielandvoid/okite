@@ -115,7 +115,8 @@ const commands = [
         .addBooleanOption(o => o.setName("enabled").setDescription("enable / disable watchdog"))
         .addIntegerOption(o => o.setName("channels").setDescription("channel count (2-10, default 3)").setMinValue(2).setMaxValue(10))
         .addIntegerOption(o => o.setName("seconds").setDescription("time window in seconds (5-300, default 30)").setMinValue(5).setMaxValue(300))
-        .addStringOption(o => o.setName("mute").setDescription("timeout or ban duration, e.g. 1h, 1d or perm; default 1d (10 chars)").setMaxLength(10)),
+        .addStringOption(o => o.setName("mute").setDescription("timeout or ban duration, e.g. 1h, 1d or perm; default 1d (10 chars)").setMaxLength(10))
+        .addStringOption(o => o.setName("action").setDescription("what happens to the account (default mute)").addChoices({ name: "mute", value: "mute" }, { name: "softban", value: "softban" }, { name: "kick", value: "kick" }, { name: "ban", value: "ban" })),
 
     new SlashCommandBuilder()
         .setName("honeypot")

@@ -36,6 +36,7 @@ const guildSchema = new mongoose.Schema({
     watchdogChannels: { type: Number, default: 3 },
     watchdogSeconds: { type: Number, default: 30 },
     watchdogMute: { type: String, default: '1d' },
+    watchdogAction: { type: String, default: 'mute' },
     honeypotChannelId: { type: String, default: null },
     honeypotAction: { type: String, default: 'softban' },
     honeypotInvite: { type: Boolean, default: false },

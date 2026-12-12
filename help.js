@@ -26,7 +26,7 @@ module.exports = {
     unban: {
         summary: 'lift a ban',
         syntax: 'unban <user> [reason]',
-        desc: 'unbans a user by mention or id, and closes their open ban infraction so a timed ban stops counting. refuses when they aren\'t banned. alias: `pardon`.',
+        desc: 'unbans a user by mention or id. their open ban infraction is closed too, so a timed ban stops counting. refuses when they aren\'t banned. alias: `pardon`.',
         perm: 'Ban Members'
     },
     setnick: {
@@ -38,13 +38,19 @@ module.exports = {
     modmail: {
         summary: 'setup remote-tickets',
         syntax: 'modmail\nmodmail setup #channel [server] [noping]\nmodmail off\nmodmail greeting <text|reset>\nmodmail closing <text|reset>\nmodmail block|unblock @user\nmodmail open @user <message>',
-        desc: 'bidirectional DM ↔ guild thread relay.\n`reply` — server identity\n`close` — terminate session, lock thread and export transcript\nnon-command thread messages remain internal. concurrent guild sessions supported via `/modmail switch`.\nalias: `mm`',
+        desc: 'bidirectional DM ↔ guild thread relay.\n`reply` — server identity\n`modreply` — moderator identity\n`close` — terminate session, lock thread and export transcript\nnon-command thread messages remain internal. concurrent guild sessions supported via `/modmail switch`.\nalias: `mm`',
         perm: 'Manage Messages (setup: Manage Channels)'
     },
     reply: {
         summary: 'reply to a modmail ticket (anon)',
-        syntax: 'reply <message>\nmodreply <message>',
-        desc: 'sends your message to the user of the modmail ticket you are in, with any files attached, as the server with its name and icon. `modreply` sends it with your name and picture instead. aliases: `r`, `mr`.',
+        syntax: 'reply <message>',
+        desc: 'send a message to the ticket user under the server name and icon. attachments supported. `modreply` exposes your identity. alias: `r`.',
+        perm: 'Manage Messages'
+    },
+    modreply: {
+        summary: 'reply as yourself in a modmail ticket (EXPOSES USERNAME)',
+        syntax: 'modreply <message>',
+        desc: 'send a message to the ticket user under your name and avatar. attachments supported. `reply` sends as the server. alias: `mr`.',
         perm: 'Manage Messages'
     },
     close: {
@@ -92,7 +98,7 @@ module.exports = {
     joingate: {
         summary: 'kicks newly-created accounts',
         syntax: 'joingate\njoingate on|off\njoingate days <1-365>\njoingate action kick|mute|log\njoingate mute <duration>\njoingate noavatar on|off\njoingate allow|unallow @user',
-        desc: 'when someone joins with an account younger than the minimum (7 days by default), okite kicks them with a DM saying when they can come back, mutes them, or only logs it. it can also catch accounts with no profile picture. `allow` lets a specific person through. alias: `gate`.',
+        desc: 'restricts newly-created accounts (default: `7d`). `action`: `kick` (DM with rejoin time) / `mute` / `log`. `noavatar on` catches default avatars; `allow` exempts a user. alias: `gate`.',
         perm: 'Manage Channels'
     },
     lockdown: {
@@ -140,7 +146,7 @@ module.exports = {
     cite: {
         summary: 'cite a rule against a message',
         syntax: 'cite <rule id> [--silent] [--mn <note>]\ncite custom <reason> [--silent] [--mn <note>]',
-        desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the specified rule are logged to the citation-logs, an infraction is recorded for the author, then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
+        desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the rule are logged to the citation-logs, and an infraction is recorded for the author. then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
         perm: 'Manage Messages'
     },
     lock: {
@@ -218,19 +224,19 @@ module.exports = {
     userdms: {
         summary: 'DM users on mod-actions (ban, kick, etc.)',
         syntax: 'userdms\nuserdms on|off\nuserdms <ban|kick|mute|unmute|warn|cite|void> on|off\nuserdms moderator on|off',
-        desc: 'notifications to the member, on by default (turn them off with `userdms off`). when on, okite DMs a member when they are banned, softbanned, kicked, muted, unmuted or warned, when their mute ends, when one of their messages is cited, or when an infraction against them is voided or deleted, with the server, what happened, the reason, the rule, how long, and the infraction number.\nthe slash form is `/userdms enabled:true`, `/userdms action:ban send:false` and `/userdms show_moderator:true`. the moderator\'s name is hidden unless you turn it on. add `--silent` (or `-s`) to a command, or `silent:true` on the slash form, to skip the DM for that one action. add `--mn <note>` or `--modnote <note>` (it takes the rest of the line, so put it last) or `modnote` on the slash form to put a note from the moderator in the DM; it also shows in that action\'s log. the DM goes out before a ban or kick, so it can still be delivered. if their DMs are closed, the moderator is told. alias: `dms`.',
+        desc: 'DMs members when a moderator acts on them. it is on by default, and `userdms off` turns it off. okite DMs a member when they are banned, softbanned, kicked, muted, unmuted or warned. they also get one when their mute ends, when one of their messages is cited, or when an infraction against them is voided or deleted. the DM says what happened, why, for how long, and the infraction number.\nthe slash form is `/userdms enabled:true`, `/userdms action:ban send:false` and `/userdms show_moderator:true`. the moderator\'s name is hidden unless you turn it on. add `--silent` (or `-s`) to a command, or `silent:true` on the slash form, to skip the DM for that one action. add `--mn <note>` or `--modnote <note>` (it takes the rest of the line, so put it last) or `modnote` on the slash form to put a note from the moderator in the DM; it also shows in that action\'s log. the DM goes out before a ban or kick, so it can still be delivered. if their DMs are closed, the moderator is told. alias: `dms`.',
         perm: 'Manage Channels'
     },
     watchdog: {
         summary: 'catch compromised accounts',
-        syntax: 'watchdog\nwatchdog on|off\nwatchdog channels <2-10>\nwatchdog seconds <5-300>\nwatchdog mute <duration>',
-        desc: 'flags identical payloads across multiple channels. staff exempt.\n**trigger criteria**\n`3` channels within `30s` by default\nURL / attachment / minimum `20 chars`\n**mitigation**\nduplicate deletion, infraction entry, user DM and mod-role ping.\ndefault: `mute 1d`\ndefault state: `enabled`',
+        syntax: 'watchdog\nwatchdog on|off\nwatchdog action mute|softban|kick|ban\nwatchdog channels <2-10>\nwatchdog seconds <5-300>\nwatchdog mute <duration>',
+        desc: 'flags identical payloads across multiple channels. staff exempt.\n**trigger criteria**\n`3` channels within `30s` by default\nURL / attachment / minimum `20 chars`\n**mitigation**\nduplicate deletion, infraction entry, user DM and mod-role ping.\nactions: `mute` / `softban` / `kick` / `ban`\ndefault: `mute 1d`\ndefault state: `enabled`',
         perm: 'Manage Channels'
     },
     honeypot: {
         summary: 'set honeypot channel for compromised accounts',
         syntax: 'honeypot\nhoneypot #channel [softban|ban|mute]\nhoneypot invite on|off\nhoneypot off',
-        desc: 'anyone who is not staff and posts in the honeypot channel is softbanned by default (banned and unbanned, which removes their messages from the last day), or banned, or muted for a day. the message is deleted, an infraction is recorded and it is logged. name the channel something nobody should type in, and tell members not to.\nwith `invite on` (off by default), a softban DM includes a one-use invite that lasts 7 days, since the account was most likely compromised.',
+        desc: 'auto-moderates a designated bait channel (staff exempt). default: softban (1d purge), or ban / mute via `action`. deletes the message and logs an infraction. `invite on` (default: off) sends a 7d single-use rejoin invite.',
         perm: 'Manage Channels'
     },
     appeals: {

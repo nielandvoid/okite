@@ -1,6 +1,6 @@
 # Okite: Privacy Policy
 
-Last updated: 2026-11-28
+Last updated: 2026-12-12
 
 Okite is a Discord moderation bot. Server admins add it to their own server, configure it there, and decide who can use it. This page describes what Okite stores, why, for how long, and how to have it removed.
 
@@ -25,6 +25,8 @@ Okite only reads what Discord sends to bots in servers it has been added to. It 
 **Modmail** (only in servers that turn it on): when you open a ticket from your DMs with Okite and choose a server, your messages, with any files, are re-posted in a private ticket thread in that server, where its moderators read and answer them. Okite stores the ticket itself: your user ID, the server, the thread, who opened, claimed and closed it, the close reason, message counts and times. While a ticket is open it also keeps the text of the current exchange (your latest messages and the mods' replies to them) so it can show you both together; that is replaced as the conversation moves on and cleared when the ticket closes. When a ticket is closed, a transcript of the thread is posted to the server's log channel. A DM sent before you open a ticket is not passed on or kept.
 
 **Mod notes**: notes moderators write about a user with `/note`, with the user ID, the author's user ID and the time. Only that server's moderators can see them. The user is not told.
+
+**Members who leave**: the user ID, username, display name and server nickname of someone who leaves, kept for 30 days so moderators can still find them by name (for example to ban them by ID).
 
 **Temporary roles**: when a moderator gives a role for a set time, the user ID, role ID, who gave it and when it ends, until okite removes the role.
 
@@ -56,6 +58,7 @@ Okite runs on a hosting provider (Render). Infractions and message data are stor
 - Infractions, including the text of any message cited in them: until a moderator deletes them (`/infraction delete`), or until the server's data is deleted.
 - Server settings, appeals, modmail tickets and mod notes: until the server's data is deleted. Mod notes can also be removed by moderators with `/note remove`.
 - Temporary roles: until the role is removed.
+- Members who leave: 30 days.
 - When Okite is removed from a server, that server's stored data (settings, infractions, message index and cache, pending prompts, snapshots, counters) is deleted after 90 days. Adding Okite back within those 90 days keeps the data. Deletion runs automatically.
 
 ## Your choices and requests

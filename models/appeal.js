@@ -16,7 +16,9 @@ const appealSchema = new mongoose.Schema({
     messageId: { type: String, default: null },
     decidedBy: { type: String, default: null },
     decidedAt: { type: Date, default: null },
-    decisionNote: { type: String, default: null }
+    decisionNote: { type: String, default: null },
+    lapsedAt: { type: Date, default: null },
+    lapseNote: { type: String, default: null }
 }, { timestamps: true });
 
 module.exports = mongoose.model('Appeal', appealSchema);
