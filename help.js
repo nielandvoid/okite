@@ -5,6 +5,12 @@ module.exports = {
         desc: 'bans a user.\nwith ban cleanup on (the default, see `bancleanup`) a transcript (.txt and .md) of their messages from every channel is posted to the log channel, their attachments are archived there, and the messages are deleted from chat. specify [duration] for tempban. reply to a message to skip the <user>. `--urgent` is for potentially illegal / heavily problematic content: the ban lands first. their newest messages are deleted at once and the rest right after. nothing is saved or logged.',
         perm: 'Ban Members'
     },
+    massban: {
+        summary: 'ban several users at once',
+        syntax: 'massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]',
+        desc: 'bans 2 to 25 users with the same reason. asks for confirmation.\neach ban works like `ban` and gets its own infraction, DM and transcript. the reply lists what happened to each user.',
+        perm: 'Ban Members'
+    },
     kick: {
         summary: 'kick a user and record an infraction',
         syntax: 'kick <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
@@ -171,6 +177,12 @@ module.exports = {
         summary: 'void a warning (same as infraction void)',
         syntax: 'unwarn <id> [reason] [--silent] [--mn <note>]',
         desc: 'voids an infraction so it stops counting. the reason is optional here. alias for `infraction void`.',
+        perm: 'Manage Messages'
+    },
+    warns: {
+        summary: 'view an infraction (same as infraction view)',
+        syntax: 'warns <id>',
+        desc: 'opens one infraction by its number. alias for `infraction view`.',
         perm: 'Manage Messages'
     },
     infraction: {

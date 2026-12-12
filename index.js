@@ -4935,11 +4935,11 @@ function fuzzyMatch(input, words) {
 }
 
 const COMMAND_WORDS = {
-    help: 'help', ping: 'ping', cite: 'cite', lookup: 'cite', purge: 'purge', ban: 'ban', lock: 'lock', unlock: 'unlock',
+    help: 'help', ping: 'ping', cite: 'cite', lookup: 'cite', purge: 'purge', ban: 'ban', massban: 'massban', lock: 'lock', unlock: 'unlock',
     kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage',
     userdms: 'userdms', dms: 'userdms', watchdog: 'watchdog', honeypot: 'honeypot', appeals: 'appeals', appeal: 'appeals', modrole: 'modrole', perms: 'perms', role: 'role', roles: 'roles', modmail: 'modmail', mm: 'modmail', reply: 'reply', r: 'reply', sreply: 'sreply', sr: 'sreply', areply: 'sreply', ar: 'sreply', modreply: 'modreply', mr: 'modreply', close: 'close', serverinfo: 'serverinfo', si: 'serverinfo', server: 'serverinfo', guildinfo: 'serverinfo', whois: 'whois', userinfo: 'whois', ui: 'whois', note: 'note', notes: 'note', modstats: 'modstats', voice: 'voice', move: 'voice', joingate: 'joingate', gate: 'joingate', lockdown: 'lockdown', setlog: 'setlog', logchannels: 'logchannels', prefix: 'prefix', autopurge: 'autopurge', autocorrect: 'autocorrect', requirerule: 'requirerule', messagelogs: 'messagelogs', bancleanup: 'bancleanup', timezone: 'timezone', tz: 'timezone',
     audit: 'security-audit', securityaudit: 'security-audit', 'security-audit': 'security-audit', obliterate: 'obliterate',
-    rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', warn: 'warn', unwarn: 'unwarn', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
+    rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', warn: 'warn', unwarn: 'unwarn', warns: 'warns', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
     alias: 'alias', aliases: 'alias'
 };
 const INFRACTION_SUBS = { view: 'view', show: 'view', user: 'user', history: 'user', list: 'user', moderator: 'moderator', mod: 'moderator', recent: 'recent', latest: 'recent', add: 'add', new: 'add', edit: 'edit', void: 'void', delete: 'delete', del: 'delete', remove: 'delete', rm: 'delete', restore: 'restore', unvoid: 'restore' };
@@ -4953,6 +4953,7 @@ const LOG_WORDS = { general: 'general', citation: 'citation', citations: 'citati
 const MANAGER_COMMANDS = ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'appeals', 'modrole', 'bancleanup', 'timezone', 'alias', 'rule', 'lock', 'unlock', 'slowmode', 'joingate', 'lockdown'];
 const COMMAND_PERMS = {
     ban: ['BanMembers', 'Ban Members'],
+    massban: ['BanMembers', 'Ban Members'],
     softban: ['BanMembers', 'Ban Members'],
     unban: ['BanMembers', 'Ban Members'],
     kick: ['KickMembers', 'Kick Members'],
@@ -4968,6 +4969,7 @@ const COMMAND_PERMS = {
     roles: null,
     ...Object.fromEntries(MANAGER_COMMANDS.map(c => [c, ['ManageChannels', 'Manage Channels']]))
 };
+const MASSBAN_MAX = 25;
 const missingCommandPerm = (perms, command) => {
     if (COMMAND_PERMS[command] === null) return null;
     const [flag, label] = COMMAND_PERMS[command] ?? ['ManageMessages', 'Manage Messages'];
@@ -4978,9 +4980,9 @@ const defaultPrefix = () => config.prefix || process.env.PREFIX || '!';
 const prefixCache = new Map();
 
 const HELP_GROUPS = [
-    ['moderation', ['ban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage']],
+    ['moderation', ['ban', 'massban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage']],
     ['members', ['whois', 'note', 'modmail', 'reply', 'modreply', 'close', 'modstats']],
-    ['infractions', ['infraction', 'warn', 'unwarn', 'alias']],
+    ['infractions', ['infraction', 'warn', 'unwarn', 'warns', 'alias']],
     ['server', ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'joingate', 'appeals', 'modrole', 'bancleanup', 'timezone', 'rule', 'perms']],
     ['utility', ['ping', 'help', 'serverinfo', 'roles', 'security-audit']]
 ];
@@ -5074,7 +5076,7 @@ function helpFor(word) {
 
 function aliasHelp(prefix, word, template) {
     const [first, second] = String(template).toLowerCase().split(/\s+/);
-    const sub = { 'infraction add': 'warn', 'infraction void': 'unwarn' }[`${COMMAND_WORDS[first] ?? first} ${INFRACTION_SUBS[second] ?? second}`];
+    const sub = { 'infraction add': 'warn', 'infraction void': 'unwarn', 'infraction view': 'warns' }[`${COMMAND_WORDS[first] ?? first} ${INFRACTION_SUBS[second] ?? second}`];
     const base = helpFor(sub ?? first);
     if (!base) return null;
     const slots = [...String(template).matchAll(/<[^>]+>|\$([1-9*])/g)].map(m => (m[1] ? (m[1] === '*' ? '[more...]' : `<arg${m[1]}>`) : m[0]));
@@ -5912,12 +5914,22 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
             const { user, used } = await takeUser(1);
             values.user = user;
             let skip = 1 + used;
-            const ruleIds = (await getServerRules(message.guildId)).map(r => r.id.toLowerCase());
-            if (args[skip] === '--rule') { skip++; values.rule = args[skip]; skip++; }
-            else if (args[skip] && (args[skip].toLowerCase() === 'custom' || ruleIds.includes(args[skip].toLowerCase()))) { values.rule = args[skip]; skip++; }
-            else values.rule = null;
-            if (parseDuration(args[skip])) { values.duration = args[skip]; skip++; }
+            const allRules = await getServerRules(message.guildId);
+            values.rule = null;
+            let bareRule = null;
+            for (let n = 0; n < 3 && args[skip]; n++) {
+                const word = args[skip].toLowerCase();
+                if (word === '--rule' && args[skip + 1]) { if (bareRule) break; values.rule = args[skip + 1]; skip += 2; continue; }
+                if (!values.rule && (word === 'custom' || allRules.some(r => r.id.toLowerCase() === word) || (/^r\d+(?:[._]\d+)*$/.test(word) && Object.keys(matchRule(allRules, word)).length))) { values.rule = bareRule = args[skip]; skip++; continue; }
+                if (!values.duration && parseDuration(args[skip])) { values.duration = args[skip]; skip++; continue; }
+                break;
+            }
             let reasonText = restAfter(argText, skip);
+            const ruleLater = !values.rule || bareRule ? reasonText.match(/(^|\s)--rule\s+(\S+)(?=\s|$)/i) : null;
+            if (ruleLater) {
+                values.rule = ruleLater[2];
+                reasonText = [bareRule, reasonText.slice(0, ruleLater.index) + reasonText.slice(ruleLater.index + ruleLater[0].length)].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+            }
             if (!values.duration && reasonText) {
                 const words = reasonText.split(/\s+/);
                 if (parseDuration(words.at(-1))) { values.duration = words.pop(); reasonText = words.join(' '); }
@@ -6108,6 +6120,7 @@ async function runPrefixMessage(message) {
     if (!command) return;
     if (command === 'history') { command = 'infraction'; argText = `user ${argText}`.trim(); }
     if (command === 'warn') { command = 'infraction'; argText = `add ${argText}`.trim(); }
+    if (command === 'warns') { command = 'infraction'; argText = `view ${argText}`.trim(); }
     if (command === 'unwarn') {
         command = 'infraction';
         argText = `void ${argText}${/^#?\d+$/.test(argText) ? ' no reason given' : ''}`.trim().replace(/^void #/, 'void ');
@@ -6206,6 +6219,60 @@ async function runPrefixMessage(message) {
         interaction.targetMessage = message;
         await handleInteraction(interaction);
         return interaction.cleanup();
+    }
+
+    if (command === 'massban') {
+        const targets = [];
+        let used = 0;
+        for (const token of rest) {
+            const u = await resolvePrefixUser(token);
+            if (!u) break;
+            used++;
+            if (!targets.some(t => t.id === u.id)) targets.push(u);
+        }
+        if (targets.length < 2) return reply(`syntax: \`${PREFIX}massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]\` (2 to ${MASSBAN_MAX} users, as mentions or ids)`);
+        if (targets.length > MASSBAN_MAX) return reply(`up to ${MASSBAN_MAX} users at a time.`);
+        const tail = restAfter(argText, used);
+        const parsedBan = await parsePrefixCommand(message, 'ban', `${targets[0].id} ${tail}`.trim(), PREFIX, settings.correct);
+        if (!parsedBan || parsedBan.error) return reply(parsedBan?.error ?? 'could not read that.');
+        const { values } = parsedBan;
+        const names = targets.map(t => `**${plainText(t.username)}**`).join(', ');
+        const prompt = await message.reply({
+            content: `ban ${targets.length} users${values.duration ? ` for ${parseDuration(values.duration).label}` : ''}${values.urgent ? ' (urgent)' : ''}? ${names}`,
+            components: [new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId(`suggest_pick:${message.id}:0`).setLabel(`Ban ${targets.length}`).setStyle(ButtonStyle.Danger),
+                new ButtonBuilder().setCustomId(`suggest_no:${message.id}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary)
+            )],
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => null);
+        if (!prompt) return;
+        const pressed = await prompt.awaitMessageComponent({ filter: i => {
+            if (i.user.id === message.author.id) return true;
+            i.reply({ content: 'only the moderator who ran the command can answer this.', ephemeral: true }).catch(() => null);
+            return false;
+        }, time: 60_000 }).catch(() => null);
+        if (!pressed || !pressed.customId.startsWith('suggest_pick')) {
+            return (pressed ? pressed.update({ content: 'no action executed.', components: [] }) : prompt.edit({ content: 'no action executed.', components: [] })).catch(() => null);
+        }
+        await pressed.update({ content: `banning ${targets.length} users…`, components: [] }).catch(() => null);
+        const lines = [];
+        for (const target of targets) {
+            const sub = createPrefixInteraction(message, 'ban', null, { ...values, user: target });
+            let last = null;
+            const keep = (payload) => { const text = typeof payload === 'string' ? payload : payload?.content; if (text && !sub.done) last = text; return null; };
+            sub.deferReply = async () => { sub.deferred = true; };
+            sub.reply = async (p) => { keep(p); sub.done = true; };
+            sub.editReply = async (p) => { keep(p); sub.done = true; };
+            sub.followUp = async () => null;
+            await handleInteraction(sub).catch(err => { last = `failed: ${err.message}`; });
+            const text = String(last ?? 'no answer.').split('\n')[0];
+            lines.push(/^banned \*\*/.test(text) ? text : `**${plainText(target.username)}**: ${text}`);
+        }
+        const banned = lines.filter(l => /^banned \*\*/.test(l)).length;
+        message.__promptMessage = prompt;
+        const done = createPrefixInteraction(message, 'massban', null, {});
+        await done.editReply(clip(`banned ${banned} of ${targets.length}.\n${lines.map(l => `\`-\` ${l}`).join('\n')}`, 2000));
+        return done.cleanup();
     }
 
     let parsed = await parsePrefixCommand(message, command, argText, PREFIX, settings.correct);
