@@ -2,7 +2,7 @@ module.exports = {
     ban: {
         summary: 'ban a user and keep a transcript of their last 7 days',
         syntax: 'ban <user> [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]',
-        desc: 'bans a user.\nwith ban cleanup on (the default, see `bancleanup`) a transcript (.txt and .md) of their messages from every channel is posted to the log channel, their attachments are archived there, and the messages are deleted from chat. specify [duration] for tempban. reply to a message to skip the <user>. `--urgent` is for potentially illegal / heavily problematic content: the ban lands first, their newest messages are deleted at once and the rest of the window right after, and nothing is saved or logged.',
+        desc: 'bans a user.\nwith ban cleanup on (the default, see `bancleanup`) a transcript (.txt and .md) of their messages from every channel is posted to the log channel, their attachments are archived there, and the messages are deleted from chat. specify [duration] for tempban. reply to a message to skip the <user>. `--urgent` is for potentially illegal / heavily problematic content: the ban lands first. their newest messages are deleted at once and the rest right after. nothing is saved or logged.',
         perm: 'Ban Members'
     },
     kick: {
@@ -14,7 +14,7 @@ module.exports = {
     softban: {
         summary: 'ban and unban at once to clear a user\'s recent messages',
         syntax: 'softban <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
-        desc: 'softbans a user.\nthe user is banned and unbanned in one step, so they can rejoin. their last 7-days\' messages are handled the same way as `ban`: transcript to the citation-logs, staff decides on the attachments (option validity: 24h), then deletion. recorded as a softban. a ban lifted by hand within a minute is recorded as one too.',
+        desc: 'softbans a user.\nthe user is banned and unbanned in one step, so they can rejoin. their messages from the last 7 days are handled the same way as `ban`. a transcript goes to the citation-logs, staff decide what happens to the attachments within 24 hours, and then the messages are deleted. recorded as a softban. a ban lifted by hand within a minute is recorded as one too.',
         perm: 'Ban Members'
     },
     mute: {
@@ -26,7 +26,7 @@ module.exports = {
     unban: {
         summary: 'lift a ban',
         syntax: 'unban <user> [reason]',
-        desc: 'unbans a user by mention or id, and closes their open ban infraction so a timed ban stops counting. refuses when they aren\'t banned. alias: `pardon`.',
+        desc: 'unbans a user by mention or id. their open ban infraction is closed too, so a timed ban stops counting. refuses when they aren\'t banned. alias: `pardon`.',
         perm: 'Ban Members'
     },
     setnick: {
@@ -43,8 +43,14 @@ module.exports = {
     },
     reply: {
         summary: 'answer a modmail ticket',
-        syntax: 'reply <message>\nmodreply <message>',
-        desc: 'sends your message to the user of the modmail ticket you are in, with any files attached, as the server with its name and icon. `modreply` sends it with your name and picture instead. aliases: `r`, `mr`.',
+        syntax: 'reply <message>',
+        desc: 'sends your message to the user of this modmail ticket under the server\'s name and icon. you can also attach files. `modreply` sends it under your name and picture instead. alias: `r`.',
+        perm: 'Manage Messages'
+    },
+    modreply: {
+        summary: 'answer a modmail ticket as yourself',
+        syntax: 'modreply <message>',
+        desc: 'sends your message to the user of this modmail ticket under your name and picture. you can also attach files. `reply` sends it as the server instead. alias: `mr`.',
         perm: 'Manage Messages'
     },
     close: {
@@ -92,7 +98,7 @@ module.exports = {
     joingate: {
         summary: 'stop brand-new accounts at the door',
         syntax: 'joingate\njoingate on|off\njoingate days <1-365>\njoingate action kick|mute|log\njoingate mute <duration>\njoingate noavatar on|off\njoingate allow|unallow @user',
-        desc: 'when someone joins with an account younger than the minimum (7 days by default), okite kicks them with a DM saying when they can come back, mutes them, or only logs it. it can also catch accounts with no profile picture. `allow` lets a specific person through. alias: `gate`.',
+        desc: 'when someone joins with an account younger than the minimum (7 days by default), you can choose between kicking them with a DM saying when they can come back, muting them, or only logging it via `action`. it can also catch accounts with no profile picture. `allow` lets a specific person through. alias: `gate`.',
         perm: 'Manage Channels'
     },
     lockdown: {
@@ -128,19 +134,19 @@ module.exports = {
     purge: {
         summary: 'delete the latest messages in this channel',
         syntax: 'purge <count> [user ...]',
-        desc: 'deletes recent messages.\nthe latest <count> messages are removed (max 1000), optionally only those from up to 10 users, given as mentions, ids or names (a name asks you to confirm who you meant). as a reply, `purge` deletes from the replied message through the command itself. messages under 14 days old go in bulk, older ones one by one (slower). ranges over 200 need confirmation, and the purge is logged before anything is deleted.',
+        desc: 'deletes recent messages.\nthe latest <count> messages are removed, up to 1000. you can limit it to up to 10 users, given as mentions, ids or names. a name asks you to confirm who you meant. as a reply, `purge` deletes from the replied message through the command itself. messages under 14 days old are deleted in bulk; older ones are deleted one by one, which is slower. ranges over 200 need confirmation, and the purge is logged before anything is deleted.',
         perm: 'Manage Messages'
     },
     'obliterate': {
         summary: 'delete everything a user has sent, in every channel',
         syntax: 'obliterate <user>',
-        desc: 'deletes every message from one user that okite can reach: all channels, threads and voice chats, all the way back.\nit asks you to confirm first, writes to the log channel before anything is deleted, and posts a transcript when it ends. messages under 14 days old go in bulk, older ones one at a time, so a large server can take hours. you can stop it from the progress message. only one runs per server at a time. works as a prefix command too: `!obliterate @user`, or as a reply to one of their messages. there the confirm and progress messages are visible in the channel, not private.',
+        desc: 'deletes every message from one user that okite can reach: all channels, threads and voice chats, all the way back.\nit asks you to confirm first, writes to the log channel before anything is deleted, and posts a transcript when it ends. messages under 14 days old are deleted in bulk and older ones one at a time, so a large server can take hours. you can stop it from the progress message. only one runs per server at a time. works as a prefix command too: `!obliterate @user`, or as a reply to one of their messages. there the confirm and progress messages are visible in the channel, not private.',
         perm: 'Manage Messages'
     },
     cite: {
         summary: 'cite a rule against a message',
         syntax: 'cite <rule id> [--silent] [--mn <note>]\ncite custom <reason> [--silent] [--mn <note>]',
-        desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the specified rule are logged to the citation-logs, an infraction is recorded for the author, then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
+        desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the rule are logged to the citation-logs, and an infraction is recorded for the author. then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
         perm: 'Manage Messages'
     },
     lock: {
@@ -170,7 +176,7 @@ module.exports = {
     infraction: {
         summary: 'view and manage recorded infractions',
         syntax: 'infraction\ninfraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
-        desc: 'views and manages infractions.\neach server numbers its own, from #1. `user` lists what was done to a member, `moderator` lists what a moderator issued, `recent`, or the command on its own, lists the latest 25 in the server, and a bare number like `!cases 57` opens that one. `void` keeps an infraction on record but stops it counting, `restore` undoes that. `delete` removes one for good after a confirmation, and writes it to the citation-logs first; its number is not reused. aliases: `cases`, `case`, `modlog`, `modlogs`, `infractions`, `inf`, `history`.',
+        desc: 'views and manages infractions.\neach server numbers its own, from #1. `user` lists what was done to a member, and `moderator` lists what a moderator issued. `recent`, or the command on its own, lists the latest 25 in the server. a bare number like `!cases 57` opens that one. `void` keeps an infraction on record but stops it counting; `restore` undoes that. `delete` removes one for good after a confirmation, and writes it to the citation-logs first; its number is not reused. aliases: `cases`, `case`, `modlog`, `modlogs`, `infractions`, `inf`, `history`.',
         perm: 'Manage Messages'
     },
     alias: {
@@ -218,19 +224,19 @@ module.exports = {
     userdms: {
         summary: 'DM users when a moderator acts on them',
         syntax: 'userdms\nuserdms on|off\nuserdms <ban|kick|mute|unmute|warn|cite|void> on|off\nuserdms moderator on|off',
-        desc: 'notifications to the member, on by default (turn them off with `userdms off`). when on, okite DMs a member when they are banned, softbanned, kicked, muted, unmuted or warned, when their mute ends, when one of their messages is cited, or when an infraction against them is voided or deleted, with the server, what happened, the reason, the rule, how long, and the infraction number.\nthe slash form is `/userdms enabled:true`, `/userdms action:ban send:false` and `/userdms show_moderator:true`. the moderator\'s name is hidden unless you turn it on. add `--silent` (or `-s`) to a command, or `silent:true` on the slash form, to skip the DM for that one action. add `--mn <note>` or `--modnote <note>` (it takes the rest of the line, so put it last) or `modnote` on the slash form to put a note from the moderator in the DM; it also shows in that action\'s log. the DM goes out before a ban or kick, so it can still be delivered. if their DMs are closed, the moderator is told. alias: `dms`.',
+        desc: 'DMs members when a moderator acts on them. it is on by default, and `userdms off` turns it off. okite DMs a member when they are banned, softbanned, kicked, muted, unmuted or warned. they also get one when their mute ends, when one of their messages is cited, or when an infraction against them is voided or deleted. the DM says what happened, why, for how long, and the infraction number.\nthe slash form is `/userdms enabled:true`, `/userdms action:ban send:false` and `/userdms show_moderator:true`. the moderator\'s name is hidden unless you turn it on. add `--silent` (or `-s`) to a command, or `silent:true` on the slash form, to skip the DM for that one action. add `--mn <note>` or `--modnote <note>` (it takes the rest of the line, so put it last) or `modnote` on the slash form to put a note from the moderator in the DM; it also shows in that action\'s log. the DM goes out before a ban or kick, so it can still be delivered. if their DMs are closed, the moderator is told. alias: `dms`.',
         perm: 'Manage Channels'
     },
     watchdog: {
         summary: 'catch compromised accounts spamming the same message',
-        syntax: 'watchdog\nwatchdog on|off\nwatchdog channels <2-10>\nwatchdog seconds <5-300>\nwatchdog mute <duration>',
-        desc: 'on by default. when someone who is not staff posts the same message, with a link, a file, or 20+ characters, in 3 channels within 30 seconds, okite times them out for a day, deletes the copies, records an infraction, DMs them to secure their account, and logs it, pinging the mod role (see `modrole`).\nchange how many channels, how many seconds and how long the timeout is with the options. the usual case is a hijacked account posting a scam image everywhere.',
+        syntax: 'watchdog\nwatchdog on|off\nwatchdog action mute|softban|kick|ban\nwatchdog channels <2-10>\nwatchdog seconds <5-300>\nwatchdog mute <duration>',
+        desc: 'on by default. when someone who is not staff posts the same message in 3 channels within 30 seconds, okite times them out for a day and deletes the copies. the message has to have a link, a file or 20+ characters. it is recorded as an infraction, they get a DM telling them to secure their account, and the mod role (see `modrole`) is pinged in the log.\nyou can choose whether to mute, softban, kick or ban them via `action`. a softban removes their messages from the last day and lets them rejoin, a kick just removes them, and a ban lasts the `mute` length (`perm` for good). for a softban or kick, the DM goes out first with a one-use rejoin invite when okite can make one. change how many channels, how many seconds and how long the timeout is with the other options. the usual case is a hijacked account posting a scam image everywhere.',
         perm: 'Manage Channels'
     },
     honeypot: {
         summary: 'set a trap channel that bots post in and people do not',
         syntax: 'honeypot\nhoneypot #channel [softban|ban|mute]\nhoneypot invite on|off\nhoneypot off',
-        desc: 'anyone who is not staff and posts in the honeypot channel is softbanned by default (banned and unbanned, which removes their messages from the last day), or banned, or muted for a day. the message is deleted, an infraction is recorded and it is logged. name the channel something nobody should type in, and tell members not to.\nwith `invite on` (off by default), a softban DM includes a one-use invite that lasts 7 days, since the account was most likely compromised.',
+        desc: 'anyone who is not staff and posts in the honeypot channel is softbanned by default, which removes their messages from the last day. you can choose whether to ban or mute them for a day instead via `action`. the message is deleted, an infraction is recorded and it is logged. name the channel something nobody should type in, and tell members not to.\nwith `invite on` (off by default), a softban DM includes a one-use invite that lasts 7 days, since the account was most likely compromised.',
         perm: 'Manage Channels'
     },
     appeals: {
@@ -248,7 +254,7 @@ module.exports = {
     bancleanup: {
         summary: 'clear a banned user\'s messages once their transcript is built',
         syntax: 'bancleanup\nbancleanup on|off [days]',
-        desc: '**on by default.** when on, `ban` and `softban` build a transcript and archive the attachments in the log channel from the last [days] days (7 by default, up to 30) of the user\'s messages in every channel, then delete those messages from chat right away. the log channel gets a card with **archive** and **erase** buttons, for anything that should not have been saved. when off, their messages stay up until staff answer the save prompt. `ban --urgent` is unchanged and deletes without saving anything.',
+        desc: '**on by default.** when on, `ban` and `softban` save a transcript and the attachments from the user\'s last [days] days of messages, 7 by default and up to 30. then those messages are deleted from chat right away. the log channel gets a card with **archive** and **erase** buttons, for anything that should not have been saved. when off, their messages stay up until staff answer the save prompt. `ban --urgent` is unchanged and deletes without saving anything.',
         perm: 'Manage Channels'
     },
     messagelogs: {

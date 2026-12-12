@@ -26,6 +26,7 @@ const {
     MediaGalleryBuilder,
     MediaGalleryItemBuilder,
     ComponentType,
+    MessageReferenceType,
     ChannelType,
     Routes
 } = require("discord.js"); require("dotenv").config();
@@ -71,6 +72,7 @@ const Appeal = require('./models/appeal');
 const Ticket = require('./models/ticket');
 const Note = require('./models/note');
 const TempRole = require('./models/temprole');
+const Departure = require('./models/departure');
 const { auditGuild, reportText } = require('./audit');
 const { guildModmail } = require('./modmail-commands');
 
@@ -417,13 +419,14 @@ function markdownTranscript({ title, description, fields = [], file }) {
     return [`# ${sentenceCase(title)}`, description, details.join('\n'), '## Transcript', `${fence}text\n${file.content}\n${fence}`].filter(Boolean).join('\n\n') + '\n';
 }
 
-function logButtons(fields, jumpUrl) {
+function logButtons(fields, jumpUrl, extra = []) {
     const row = new ActionRowBuilder();
     if (jumpUrl) row.addComponents(new ButtonBuilder().setLabel('Jump to message').setStyle(ButtonStyle.Link).setURL(String(jumpUrl)));
     const person = fields.find(f => f && AVATAR_FIELDS.includes(String(f.name).toLowerCase()) && /<@!?(\d+)>/.test(String(f.value)));
     const id = person && String(person.value).match(/<@!?(\d+)>/)[1];
     if (id) row.addComponents(new ButtonBuilder().setCustomId(`logid:${id}`).setLabel('Get User-ID').setStyle(ButtonStyle.Secondary));
-    return jumpUrl || id ? row : null;
+    if (extra.length) row.addComponents(...extra);
+    return jumpUrl || id || extra.length ? row : null;
 }
 
 async function sendLog(guild, entry) {
@@ -446,7 +449,7 @@ async function sendLog(guild, entry) {
         attached: uploads.filter(u => !u.image).map(u => u.name),
         transcriptNames: []
     };
-    const buttons = logButtons(fields, jump?.value);
+    const buttons = logButtons(fields, jump?.value, entry.buttons ?? []);
     const transcript = file ? [
         new AttachmentBuilder(Buffer.from(file.content, 'utf8'), { name: file.name }),
         new AttachmentBuilder(Buffer.from(markdownTranscript({ ...entry, file }), 'utf8'), { name: file.name.replace(/\.txt$/i, '') + '.md' })
@@ -1393,7 +1396,7 @@ async function deleteGuildData(guildId) {
     await supabase.from('bot_state').delete().eq('key', `case_floor:${guildId}`);
     if (process.env.MONGODB_URI) {
         await Guild.deleteOne({ guildId });
-        await Promise.all([Appeal.deleteMany({ guildId }), Ticket.deleteMany({ guildId }), Note.deleteMany({ guildId }), TempRole.deleteMany({ guildId })]);
+        await Promise.all([Appeal.deleteMany({ guildId }), Ticket.deleteMany({ guildId }), Note.deleteMany({ guildId }), TempRole.deleteMany({ guildId }), Departure.deleteMany({ guildId })]);
     }
     guildConfigCache.delete(guildId);
 }
@@ -1752,6 +1755,13 @@ async function downloadAttachments(attachments, budget = MAX_UPLOAD_BYTES) {
 }
 const safeName = (name) => String(name || 'file').replace(/[^\w.-]/g, '_').slice(-80);
 
+const forwardOf = (m) => (m?.reference?.type === MessageReferenceType.Forward ? m.messageSnapshots?.first?.() ?? null : null);
+const messageText = (m) => {
+    const fwd = forwardOf(m);
+    return fwd ? `(forwarded) ${fwd.content || ''}`.trim() : m?.content;
+};
+const messageFiles = (m) => forwardOf(m)?.attachments ?? m?.attachments;
+
 function indexMessage(message) {
     if (!supabase) return;
     indexBuffer.push({
@@ -1790,8 +1800,8 @@ function cacheRow(m) {
         channel_id: m.channelId,
         author_id: m.author.id,
         author_name: m.author.username,
-        content: (m.content || '').slice(0, 4000),
-        attachments: Array.from(m.attachments?.values?.() ?? []).map(a => ({ name: a.name, size: a.size, type: a.contentType })),
+        content: (messageText(m) || '').slice(0, 4000),
+        attachments: Array.from(messageFiles(m)?.values?.() ?? []).map(a => ({ name: a.name, size: a.size, type: a.contentType })),
         embeds: m.embeds?.length ?? 0,
         stickers: Array.from(m.stickers?.values?.() ?? []).map(st => st.name),
         reply_to: m.reference?.messageId ?? null,
@@ -2066,7 +2076,7 @@ function buildBanTranscript(target, infraction, messages, missing) {
         if (m.embeds.length > 0) extras += ` [${m.embeds.length} embed(s)]`;
         if (m.stickers.size > 0) extras += ` [stickers: ${m.stickers.map(st => st.name).join(', ')}]`;
         if (m.reference?.messageId) extras += ` [reply to ${m.reference.messageId}]`;
-        return `[${m.createdAt.toISOString()}] #${m.channel?.name ?? m.channelId} <${m.id}>: ${m.content}${extras}`;
+        return `[${m.createdAt.toISOString()}] #${m.channel?.name ?? m.channelId} <${m.id}>: ${messageText(m)}${extras}`;
     });
     return `${header}\n${lines.join('\n')}`;
 }
@@ -2780,7 +2790,7 @@ function purgePreview(messages, limit = PURGE_PREVIEW_CHARS, zone) {
     let used = 0;
     for (const m of messages) {
         const files = m.attachments?.size ? ` \\[+${m.attachments.size} file${m.attachments.size > 1 ? 's' : ''}\\]` : '';
-        const [first, ...more] = String(m.content || '').replace(/\s+$/, '').split('\n');
+        const [first, ...more] = String(messageText(m) || '').replace(/\s+$/, '').split('\n');
         let block = `[\`${clockText(m.createdAt, zone)}\`] **${plainText(m.author.username)}**: ${plainText(first) || (more.length ? '' : '*(no text)*')}${more.map(l => `\n\u00A0\u00A0\u00A0\u00A0${plainText(l)}`).join('')}${files}`;
         if (used + block.length + 1 > limit - 40 && blocks.length) break;
         if (!blocks.length) block = cut(block, limit - 40);
@@ -2840,7 +2850,7 @@ async function executePurge(interaction, toDelete, { label, detailFields = [] })
         if (m.embeds.length > 0) extras += ` [${m.embeds.length} embed(s)]`;
         if (m.stickers.size > 0) extras += ` [stickers: ${m.stickers.map(s => s.name).join(', ')}]`;
         if (m.reference?.messageId) extras += ` [reply to ${m.reference.messageId}]`;
-        logsLines.push(`[${time}] ${m.author.username} (${m.author.id}) <${m.id}>: ${m.content}${extras}`);
+        logsLines.push(`[${time}] ${m.author.username} (${m.author.id}) <${m.id}>: ${messageText(m)}${extras}`);
     }
     const transcript = `${header}\n${logsLines.join('\n')}`;
 
@@ -3025,6 +3035,7 @@ async function handleInteraction(interaction) {
     if (interaction.isAutocomplete?.()) return handleAutocomplete(interaction).catch(() => interaction.respond([]).catch(() => null));
     if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appeal|appealnext|appealmodal):/.test(interaction.customId)) return handleAppealStart(interaction);
     if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appealdecide|appealdeny):/.test(interaction.customId)) return handleAppealDecision(interaction);
+    if (interaction.isButton?.() && interaction.customId.startsWith('appealreview:')) return reviewAppealCase(interaction);
     if ((interaction.isButton?.() || interaction.isStringSelectMenu?.()) && /^(pmwhere|pmallow|pmdeny|pmapply|pmclear|pmcancel)(:|$)/.test(interaction.customId)) return handlePermsComponent(interaction);
     if ((interaction.isButton?.() || interaction.isModalSubmit?.() || interaction.isStringSelectMenu?.()) && /^(mmopen|mmopenpick|mmcancel|mmcloseask|mmcloseyes|mmswitch|mmview|mmignore|mmreply|mmreplymodal|mmclaim|mmclose|mmclosemodal)(:|$)/.test(interaction.customId)) return handleModmailComponent(interaction);
     if (interaction.isChatInputCommand?.() && !interaction.guild && interaction.commandName === 'modmail') return runDmModmail(interaction);
@@ -3037,6 +3048,7 @@ async function handleInteraction(interaction) {
     const isMod = perms && (perms.has(PermissionFlagsBits.ManageMessages) || perms.has(PermissionFlagsBits.Administrator));
     const isManager = perms && (perms.has(PermissionFlagsBits.ManageChannels) || perms.has(PermissionFlagsBits.Administrator));
 
+    if (interaction.isButton?.() && interaction.customId.startsWith('wdx:')) return handleWatchdogButton(interaction);
     if (interaction.isButton?.() && interaction.customId.startsWith('casespage:')) {
         if (!isMod) return interaction.reply({ content: 'you need **Manage Messages** to page through cases.', ephemeral: true });
         if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
@@ -3229,19 +3241,23 @@ async function handleInteraction(interaction) {
             const channels = options.getInteger('channels') ?? null;
             const seconds = options.getInteger('seconds') ?? null;
             const mute = options.getString('mute') ?? null;
-            if (enabled === null && channels === null && seconds === null && mute === null) return interaction.reply({ content: describeExtras.watchdog(current), ephemeral: true });
+            const action = options.getString('action') ?? null;
+            if (enabled === null && channels === null && seconds === null && mute === null && action === null) return interaction.reply({ content: describeExtras.watchdog(current), ephemeral: true });
+            if (action && !WATCHDOG_ACTIONS.includes(action)) return interaction.reply({ content: 'the action is `mute`, `softban`, `kick` or `ban`.', ephemeral: true });
             const muteLength = mute ? parseDuration(mute) : null;
-            if (mute && (!muteLength || muteLength.permanent || muteLength.ms < 60_000 || muteLength.ms > MAX_TIMEOUT_MS)) {
-                return interaction.reply({ content: 'the mute has to be between 1 minute and 27 days, like `1h` or `1d`.', ephemeral: true });
+            const banning = (action ?? current.action) === 'ban';
+            if (mute && (!muteLength || (!banning && (muteLength.permanent || muteLength.ms > MAX_TIMEOUT_MS)) || (!muteLength.permanent && muteLength.ms < 60_000))) {
+                return interaction.reply({ content: banning ? 'the ban length is at least 1 minute, like `1d` or `7d`, or `perm`.' : 'the mute has to be between 1 minute and 27 days, like `1h` or `1d`.', ephemeral: true });
             }
             const update = {};
             if (enabled !== null) update.watchdogEnabled = enabled;
             if (channels !== null) update.watchdogChannels = Math.min(10, Math.max(2, channels));
             if (seconds !== null) update.watchdogSeconds = Math.min(300, Math.max(5, seconds));
             if (muteLength) update.watchdogMute = mute.trim().toLowerCase();
+            if (action) update.watchdogAction = action;
             await setExtras(guildId, update);
             const now = (await getExtras(guildId)).watchdog;
-            if (sameSetting(current, now)) return alreadySet(interaction, channels === null && seconds === null && mute === null ? `watchdog is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeExtras.watchdog(now)}`);
+            if (sameSetting(current, now)) return alreadySet(interaction, channels === null && seconds === null && mute === null && action === null ? `watchdog is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeExtras.watchdog(now)}`);
             logInBackground(interaction.guild, {
                 title: 'watchdog changed',
                 kind: 'server',
@@ -4738,7 +4754,7 @@ async function eraseUserMessages(channel, messages, state) {
             if (m.embeds.length > 0) extras += ` [${m.embeds.length} embed(s)]`;
             if (m.stickers.size > 0) extras += ` [stickers: ${m.stickers.map(st => st.name).join(', ')}]`;
             if (m.reference?.messageId) extras += ` [reply to ${m.reference.messageId}]`;
-            const line = `[${m.createdAt.toISOString()}] #${channel.name ?? channel.id} <${m.id}>: ${m.content}${extras}`;
+            const line = `[${m.createdAt.toISOString()}] #${channel.name ?? channel.id} <${m.id}>: ${messageText(m)}${extras}`;
             state.lines.push(line);
             state.bytes += line.length + 1;
         } else {
@@ -4963,7 +4979,7 @@ const prefixCache = new Map();
 
 const HELP_GROUPS = [
     ['moderation', ['ban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage']],
-    ['members', ['whois', 'note', 'modmail', 'reply', 'close', 'modstats']],
+    ['members', ['whois', 'note', 'modmail', 'reply', 'modreply', 'close', 'modstats']],
     ['infractions', ['infraction', 'warn', 'unwarn', 'alias']],
     ['server', ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'joingate', 'appeals', 'modrole', 'bancleanup', 'timezone', 'rule', 'perms']],
     ['utility', ['ping', 'help', 'serverinfo', 'roles', 'security-audit']]
@@ -5257,12 +5273,32 @@ const nameScore = (typed, name) => {
     return Math.max(0, 1 - editDistance(a, b) / Math.max(a.length, b.length));
 };
 
+async function findDepartedUsers(guild, typed) {
+    const found = new Map();
+    const since = new Date(Date.now() - 30 * 86400e3);
+    for (const d of await departureStore.find({ guildId: guild.id, leftAt: { $gte: since } }, { sort: { leftAt: -1 }, limit: 2000 }).catch(() => [])) {
+        const score = Math.max(...[d.username, d.globalName, d.nickname].map(n => nameScore(typed, n)));
+        if (score >= 0.6 && !found.has(d.userId)) found.set(d.userId, { id: d.userId, name: d.username, score, at: d.leftAt, left: true });
+    }
+    if (supabase) {
+        const { data } = await supabase.from('message_cache').select('author_id,author_name,created_at').eq('guild_id', guild.id).ilike('author_name', `%${String(typed).replace(/[%_\\]/g, '')}%`).order('created_at', { ascending: false }).limit(200).then(r => r, () => ({ data: [] }));
+        for (const r of data || []) {
+            if (found.has(r.author_id) || guild.members.cache.has(r.author_id)) continue;
+            const score = nameScore(typed, r.author_name);
+            if (score >= 0.6) found.set(r.author_id, { id: r.author_id, name: r.author_name, score, at: r.created_at, left: false });
+        }
+    }
+    const list = [...found.values()].sort((x, y) => y.score - x.score || new Date(y.at) - new Date(x.at));
+    const best = list[0]?.score ?? 0;
+    return list.filter(u => u.score >= best - 0.12).slice(0, 5);
+}
+
 async function findSimilarMembers(guild, typed, banned = false) {
     const pool = new Map();
     if (banned) {
         for (const ban of (await guild.bans.fetch().catch(() => new Map())).values()) pool.set(ban.user.id, { user: ban.user, names: [ban.user.username, ban.user.globalName] });
     } else {
-        const found = await guild.members.search({ query: typed.slice(0, 32), limit: 25 }).catch(() => new Map());
+        const found = await Promise.race([guild.members.search({ query: typed.slice(0, 32), limit: 25 }).catch(() => new Map()), new Promise(resolve => setTimeout(() => resolve(new Map()), 3000))]);
         for (const m of [...found.values(), ...guild.members.cache.values()]) pool.set(m.id, { user: m.user, names: [m.user.username, m.user.globalName, m.nickname] });
     }
     const scored = [];
@@ -5381,6 +5417,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         if (!replyUser && !message.__suggest && args[i] && /^[\p{L}\p{N}_.'-]{2,32}$/u.test(args[i]) && !args[i].startsWith('-') && !parseDuration(args[i])) {
             const hits = await findSimilarMembers(message.guild, args[i], name === 'unban');
             if (hits.length) message.__suggest = { index: i, matches: hits };
+            else message.__noMatch = args[i];
         }
         return { user: replyUser, used: 0 };
     };
@@ -5670,7 +5707,8 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         if (ON_OFF[first]) values.enabled = ON_OFF[first] === 'on';
         else if (['channels', 'seconds'].includes(first) && /^\d+$/.test(args[1] || '')) values[first] = Number(args[1]);
         else if (first === 'mute' && args[1]) values.mute = args[1];
-        else return fail(`syntax: \`${PREFIX}watchdog\` to show, \`${PREFIX}watchdog on|off\`, \`${PREFIX}watchdog channels <2-10>\`, \`${PREFIX}watchdog seconds <5-300>\` or \`${PREFIX}watchdog mute <duration>\``);
+        else if (first === 'action' && WATCHDOG_ACTIONS.includes(args[1]?.toLowerCase())) values.action = args[1].toLowerCase();
+        else return fail(`syntax: \`${PREFIX}watchdog\` to show, \`${PREFIX}watchdog on|off\`, \`${PREFIX}watchdog action mute|softban|kick|ban\`, \`${PREFIX}watchdog channels <2-10>\`, \`${PREFIX}watchdog seconds <5-300>\` or \`${PREFIX}watchdog mute <duration>\``);
         return { commandName: 'watchdog', subcommand, values };
     }
 
@@ -5847,7 +5885,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
 
         subcommand = args[0]?.toLowerCase();
         if (['view', 'edit', 'void', 'restore', 'delete'].includes(subcommand)) {
-            values.id = Number.parseInt(args[1], 10);
+            values.id = Number.parseInt(String(args[1] ?? '').replace(/^#/, ''), 10);
             if (!Number.isInteger(values.id) || values.id < 1) return fail(`syntax: \`${PREFIX}infraction ${subcommand} <id>${subcommand === 'edit' || subcommand === 'void' ? ' <reason>' : ''}${subcommand === 'void' || subcommand === 'delete' ? ' [--silent] [--mn <note>]' : ''}\`${subcommand === 'view' ? ` (for a user's history use \`${PREFIX}infraction user @user\`)` : ''}`);
             if (subcommand === 'edit' || subcommand === 'void') {
                 values.reason = restAfter(argText, 2);
@@ -5891,7 +5929,7 @@ function isReadOnlyCommand(commandName, subcommand, values = {}) {
     if (commandName === 'prefix') return !subcommand || subcommand === 'show';
     if (commandName === 'autopurge' || commandName === 'autocorrect' || commandName === 'requirerule' || commandName === 'messagelogs') return values.enabled === undefined || values.enabled === null;
     if (commandName === 'userdms') return values.enabled === undefined && values.action === undefined && values.show_moderator === undefined;
-    if (commandName === 'watchdog') return ['enabled', 'channels', 'seconds', 'mute'].every(k => values[k] === undefined);
+    if (commandName === 'watchdog') return ['enabled', 'channels', 'seconds', 'mute', 'action'].every(k => values[k] === undefined);
     if (commandName === 'honeypot') return !values.channel && !values.action && !values.off && values.invite === undefined;
     if (commandName === 'modrole') return !values.role && !values.off;
     if (commandName === 'appeals') return subcommand === 'list';
@@ -6169,6 +6207,14 @@ async function runPrefixMessage(message) {
         words[hint.index] = chosen.user.id;
         parsed = await parsePrefixCommand(message, command, words.join(' '), PREFIX, settings.correct);
         if (!parsed) return;
+    }
+    if (parsed.error && message.__noMatch) {
+        const typed = clip(message.__noMatch, 32);
+        const usage = `\`${PREFIX}${command} <id>${['ban', 'unban'].includes(command) ? ' [reason]' : ''}\``;
+        const gone = await findDepartedUsers(message.guild, message.__noMatch).catch(() => []);
+        if (!gone.length) return reply(`no member named \`${typed}\`. if they left the server, use their user ID instead: ${usage}.`);
+        const lines = gone.map(u => `\`-\` @${plainText(u.name ?? 'unknown')} \`${u.id}\` / ${u.left ? 'left' : 'last seen'} <t:${unix(u.at)}:R>`);
+        return reply(`no member named \`${typed}\`. former members:\n${lines.join('\n')}\nuse their ID: ${usage}.`);
     }
     if (parsed.error) return reply(parsed.error);
 
@@ -6475,10 +6521,13 @@ client.on(Events.MessageDelete, safe(async (message) => {
     const stored = (!message.author || message.partial || message.content == null) ? await lookupCachedMessage(message.guildId, message.id).catch(() => null) : null;
     const author = message.author ?? (stored ? { id: stored.author_id, username: stored.author_name } : null);
     if (author && urgentActive(message.guildId, author.id)) return forget();
-    const content = message.content ?? stored?.content;
-    const files = message.attachments ? Array.from(message.attachments.values()).map(describeAttachmentLink).join('\n') : (stored?.attachments || []).map(a => describeFile(a.name, a.type, a.size)).join('\n');
+    const forward = forwardOf(message);
+    const content = (message.content == null && !forward) ? stored?.content : messageText(message);
+    const live = messageFiles(message);
+    const files = live ? Array.from(live.values()).map(describeAttachmentLink).join('\n') : (stored?.attachments || []).map(a => describeFile(a.name, a.type, a.size)).join('\n');
+    const source = forward && message.reference?.messageId ? `https://discord.com/channels/${message.reference.guildId ?? '@me'}/${message.reference.channelId}/${message.reference.messageId}` : '';
 
-    const pictures = await downloadAttachments(message.attachments);
+    const pictures = await downloadAttachments(live);
     pictures.uploads.push(...await keepLinkedFiles(content, MAX_UPLOAD_BYTES - pictures.uploads.reduce((n, u) => n + u.buffer.length, 0)));
 
     const deleter = author ? await findMessageDeleter(message.guild, author.id, message.channelId) : { kind: 'no-author' };
@@ -6499,6 +6548,7 @@ client.on(Events.MessageDelete, safe(async (message) => {
             { name: 'content', value: clip(content, 2800) || (message.partial && !stored ? '*(not cached)*' : '*(no text)*'), code: !!content, paint: paintRed },
             linksField(content),
             { name: 'attachments', value: files },
+            { name: 'forwarded from', value: source },
             { name: 'message id', value: message.id, inline: true },
             { name: 'sent at', value: message.createdAt ? message.createdAt.toISOString() : (stored?.created_at ?? ''), inline: true },
             { name: 'jump', value: `https://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}` }
@@ -6520,7 +6570,7 @@ client.on(Events.MessageBulkDelete, safe(async (messages, channel) => {
         .map(m => {
             const r = stored.get(m.id);
             const time = m.createdAt?.toISOString() ?? r?.created_at ?? '?';
-            return `[${time}] ${m.author?.username ?? r?.author_name ?? 'unknown'} (${m.author?.id ?? r?.author_id ?? '?'}): ${m.content ?? r?.content ?? '(not cached)'}`;
+            return `[${time}] ${m.author?.username ?? r?.author_name ?? 'unknown'} (${m.author?.id ?? r?.author_id ?? '?'}): ${messageText(m) ?? r?.content ?? '(not cached)'}`;
         });
     await sendLog(channel.guild, {
         title: 'bulk delete',
@@ -6587,6 +6637,9 @@ client.on(Events.GuildMemberAdd, safe(async (member) => {
 }));
 
 client.on(Events.GuildMemberRemove, safe(async (member) => {
+    if (member.user && !member.user.bot) {
+        departureStore.create({ guildId: member.guild.id, userId: member.id, username: member.user.username ?? null, globalName: member.user.globalName ?? null, nickname: member.nickname ?? null, leftAt: new Date() }).catch(err => console.error('departure save error:', err.message));
+    }
     if (botKicks.delete(`${member.guild.id}:${member.id}`)) return;
     const kick = await findExecutor(member.guild, AuditLogEvent.MemberKick, member.id);
     await sendLog(member.guild, {
@@ -6622,7 +6675,7 @@ async function getExtras(guildId) {
     const src = doc ?? config;
     const custom = Array.isArray(src.appealQuestions) && src.appealQuestions.length > 0;
     const extras = {
-        watchdog: { enabled: src.watchdogEnabled !== false, channels: src.watchdogChannels || 3, seconds: src.watchdogSeconds || 30, mute: src.watchdogMute || '1d' },
+        watchdog: { enabled: src.watchdogEnabled !== false, channels: src.watchdogChannels || 3, seconds: src.watchdogSeconds || 30, mute: src.watchdogMute || '1d', action: WATCHDOG_ACTIONS.includes(src.watchdogAction) ? src.watchdogAction : 'mute' },
         honeypot: { channelId: src.honeypotChannelId || null, action: src.honeypotAction || 'softban', invite: !!src.honeypotInvite },
         appeals: { enabled: !!src.appealsEnabled, channelId: src.appealsChannelId || null, questions: custom ? src.appealQuestions.map(q => ({ label: q.label, hint: q.hint || '' })) : [], custom, blocked: Array.isArray(src.appealBlocked) ? src.appealBlocked : [] },
         modRoleId: src.modRoleId || null,
@@ -6679,27 +6732,70 @@ async function checkCompromised(message) {
     return true;
 }
 
+const WATCHDOG_ACTIONS = ['mute', 'softban', 'kick', 'ban'];
+
+const WATCHDOG_DM = {
+    mute: 'your account posted the same message in several channels at once, which usually means it was taken over. change your password and turn on 2FA, then ask the mods to lift the timeout.',
+    out: 'your account posted the same message in several channels at once, which usually means it was taken over. change your password and turn on 2FA, then rejoin.',
+    ban: 'your account posted the same message in several channels at once, which usually means it was taken over. change your password and turn on 2FA.'
+};
+const WATCHDOG_DONE = (action, duration) => (action === 'mute' ? `timed out for ${duration.label}` : action === 'kick' ? 'kicked' : action === 'ban' ? `banned${duration.permanent ? '' : ` for ${duration.label}`}` : 'softbanned; their messages from the last day were removed');
+const WATCHDOG_NEXT = { mute: ['softban', 'kick', 'ban'], kick: ['ban'], softban: ['ban'], ban: [] };
+
+async function watchdogAct({ guild, user, member, action, duration, reason, channelId, by }) {
+    const able = action === 'mute' ? member?.moderatable : action === 'kick' ? member?.kickable : action === 'ban' ? (member ? member.bannable : true) : member?.bannable;
+    if (!able) return { done: false, dm: 'off', infraction: null };
+    let dm = 'off';
+    let done;
+    if (action === 'mute') {
+        done = await member.timeout(Math.min(duration.ms ?? MAX_TIMEOUT_MS, MAX_TIMEOUT_MS), reason).then(() => true).catch(() => false);
+    } else {
+        const invite = action === 'ban' ? null : await rejoinInvite(guild, channelId);
+        dm = await dmUser({ guild, user, action, reason: action === 'ban' ? WATCHDOG_DM.ban : WATCHDOG_DM.out, duration: action === 'ban' ? duration : undefined, note: invite ? `Rejoin once the account is secure:\n> ${invite}` : undefined });
+        const key = `${guild.id}:${user.id}`;
+        if (action === 'kick') {
+            botKicks.add(key);
+            done = await member.kick(reason).then(() => true).catch(() => false);
+        } else {
+            botBans.add(key);
+            if (action === 'softban') botUnbans.add(key);
+            done = await guild.members.ban(user, { deleteMessageSeconds: 86400, reason }).then(() => true).catch(() => false);
+            if (done && action === 'softban') await guild.members.unban(user, 'watchdog softban: lifting straight away').catch(() => null);
+        }
+        setTimeout(() => { botKicks.delete(key); botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
+    }
+    const infraction = done ? await createInfraction({ guild_id: guild.id, target_user_id: user.id, moderator_id: by, rule_id: null, rule_text_snapshot: reason, action_type: action, ...(action === 'mute' || action === 'ban' ? durationColumns(duration) : {}) }) : null;
+    if (done && action === 'mute') dm = await dmUser({ guild, user, action: 'mute', reason: WATCHDOG_DM.mute, duration, infraction });
+    return { done, dm, infraction };
+}
+
+const watchdogButtons = (userId, actions, purge = true) => [
+    ...actions.map(a => new ButtonBuilder().setCustomId(`wdx:${a}:${userId}`).setLabel(a === 'softban' ? 'Softban' : a === 'kick' ? 'Kick' : 'Ban').setStyle(a === 'ban' ? ButtonStyle.Danger : ButtonStyle.Secondary)),
+    ...(purge ? [new ButtonBuilder().setCustomId(`wdx:purge:${userId}`).setLabel('Purge 7d').setStyle(ButtonStyle.Secondary)] : [])
+];
+
 async function punishCompromised(message, posts, settings) {
     const { guild, author } = message;
     const duration = parseDuration(settings.mute) || parseDuration('1d');
     const channels = [...new Set(posts.map(p => p.channelId))];
     const reason = `compromised account: the same message in ${channels.length} channels within ${settings.seconds}s`;
     const member = message.member ?? await guild.members.fetch(author.id).catch(() => null);
-    const muted = member?.moderatable ? await member.timeout(Math.min(duration.ms ?? MAX_TIMEOUT_MS, MAX_TIMEOUT_MS), reason).then(() => true).catch(() => false) : false;
+    const action = settings.action || 'mute';
+    const { done, dm, infraction } = await watchdogAct({ guild, user: author, member, action, duration, reason, channelId: message.channelId, by: client.user.id });
     await Promise.all(posts.map(p => {
         suppressedDeletes.add(p.messageId);
         return guild.channels.cache.get(p.channelId)?.messages.delete(p.messageId).catch(() => null);
     }));
-    const infraction = muted ? await createInfraction({ guild_id: guild.id, target_user_id: author.id, moderator_id: client.user.id, rule_id: null, rule_text_snapshot: reason, action_type: 'mute', ...durationColumns(duration) }) : null;
-    const dm = muted ? await dmUser({ guild, user: author, action: 'mute', reason: 'your account posted the same message in several channels at once, which usually means it was taken over. change your password and turn on 2FA, then ask the mods to lift the timeout.', duration, infraction }) : 'off';
+    const result = done ? WATCHDOG_DONE(action, duration) : `not ${action === 'mute' ? 'timed out' : action === 'kick' ? 'kicked' : action === 'ban' ? 'banned' : 'softbanned'} (their role is too high, or okite lacks the permission)`;
     logInBackground(guild, {
         title: `compromised account caught${infraction ? ` / infraction #${infraction.case_number}` : ''}`,
         kind: 'moderation',
         color: COLORS.coffee,
         pingRole: (await getExtras(guild.id)).modRoleId,
+        buttons: watchdogButtons(author.id, done ? WATCHDOG_NEXT[action] : WATCHDOG_NEXT.mute),
         fields: [
             { name: 'user', value: who(author), inline: true },
-            { name: 'action', value: muted ? `timed out for ${duration.label}` : 'not timed out (their role is too high, or okite lacks Timeout Members)', inline: true },
+            { name: 'action', value: result, inline: true },
             { name: 'channels', value: channels.map(id => `<#${id}>`).join(' '), inline: true },
             { name: 'deleted', value: `${posts.length} message${posts.length === 1 ? '' : 's'}`, inline: true },
             { name: 'DM', value: dm === 'sent' ? 'sent' : dm === 'failed' ? 'their DMs are closed' : '', inline: true },
@@ -6707,6 +6803,47 @@ async function punishCompromised(message, posts, settings) {
             { name: 'files', value: posts[0].files.join('\n') }
         ]
     });
+}
+
+async function handleWatchdogButton(interaction) {
+    const [, action, userId] = interaction.customId.split(':');
+    const perms = interaction.memberPermissions;
+    const need = action === 'purge' ? PermissionFlagsBits.ManageMessages : action === 'kick' ? PermissionFlagsBits.KickMembers : PermissionFlagsBits.BanMembers;
+    if (!perms?.has(need) && !perms?.has(PermissionFlagsBits.Administrator)) {
+        return interaction.reply({ content: `you need **${action === 'purge' ? 'Manage Messages' : action === 'kick' ? 'Kick Members' : 'Ban Members'}** for that.`, ephemeral: true });
+    }
+    if (userId === client.user.id) return interaction.reply({ content: selfReply(), ephemeral: true });
+    const rank = await outranked(interaction, userId);
+    if (rank) return interaction.reply({ content: rank, ephemeral: true });
+    await interaction.deferReply({ ephemeral: true }).catch(() => null);
+    const guild = interaction.guild;
+    const user = await client.users.fetch(userId).catch(() => null);
+    if (!user) return interaction.editReply('that account could not be found.').catch(() => null);
+    let said;
+    if (action === 'purge') {
+        const removed = await urgentPurge(guild, userId, 7, Promise.resolve(true));
+        said = `deleted ${removed} message${removed === 1 ? '' : 's'} from the last 7 days.`;
+        logInBackground(guild, { title: 'compromised account purged', kind: 'purge', color: COLORS.danger, fields: [{ name: 'user', value: who(user), inline: true }, { name: 'moderator', value: who(interaction.user), inline: true }, { name: 'deleted', value: `${removed} message${removed === 1 ? '' : 's'} from the last 7 days`, inline: true }] });
+    } else {
+        const member = await guild.members.fetch(userId).catch(() => null);
+        if (action === 'kick' && !member) return interaction.editReply('they are not in the server anymore.').catch(() => null);
+        const duration = { permanent: true, ms: null, label: 'Permanent' };
+        const reason = `compromised account, ${action} by ${interaction.user.username}`;
+        const { done, infraction } = await watchdogAct({ guild, user, member, action, duration, reason, channelId: interaction.channelId, by: interaction.user.id });
+        if (!done) return interaction.editReply(pick(QUIPS.aboveOkite)).catch(() => null);
+        said = `${WATCHDOG_DONE(action, duration)}${infraction ? ` (infraction #${infraction.case_number})` : ''}.`;
+        logInBackground(guild, { title: `compromised account ${action === 'ban' ? 'banned' : action === 'kick' ? 'kicked' : 'softbanned'}${infraction ? ` / infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: [{ name: 'user', value: who(user), inline: true }, { name: 'moderator', value: who(interaction.user), inline: true }] });
+    }
+    const message = interaction.message;
+    if (message) {
+        const left = (message.components ?? []).flatMap(c => c.components ?? []).map(b => b.customId).filter(id => id?.startsWith('wdx:')).map(id => id.split(':')[1]);
+        const actions = action === 'purge' ? left.filter(a => a !== 'purge') : left.filter(a => a !== 'purge' && (WATCHDOG_NEXT[action] ?? []).includes(a));
+        const keepPurge = action !== 'purge' && left.includes('purge');
+        const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`logid:${userId}`).setLabel('Get User-ID').setStyle(ButtonStyle.Secondary), ...watchdogButtons(userId, actions, keepPurge));
+        const components = (message.components ?? []).map(c => ((c.components ?? []).some(b => b.customId?.startsWith('wdx:')) ? row : c));
+        await message.edit({ components }).catch(err => console.error('watchdog card edit error:', err.message));
+    }
+    return interaction.editReply(said).catch(() => null);
 }
 
 async function rejoinInvite(guild, preferredId) {
@@ -6792,6 +6929,10 @@ const appealStore = {
     async open(guildId, userId, kind) {
         if (useAppealDb()) return Appeal.findOne({ guildId, userId, kind, status: 'pending' }).lean().catch(() => null);
         return [...appealMemory.values()].find(a => a.guildId === guildId && a.userId === userId && a.kind === kind && a.status === 'pending') ?? null;
+    },
+    async pendingTimed() {
+        if (useAppealDb()) return Appeal.find({ status: 'pending', kind: { $in: ['mute', 'ban'] } }).limit(200).lean().catch(() => []);
+        return [...appealMemory.values()].filter(a => a.status === 'pending' && ['mute', 'ban'].includes(a.kind));
     },
     async lastDenied(guildId, userId, kind) {
         if (useAppealDb()) return Appeal.findOne({ guildId, userId, kind, status: 'denied' }).sort({ decidedAt: -1 }).lean().catch(() => null);
@@ -6904,6 +7045,7 @@ async function submitAppeal(interaction, guild, appeals, kind, caseNumber, quest
 }
 
 function renderAppeal({ record, user, target, decision }) {
+    const lapsed = !decision && record.status === 'lapsed';
     const kind = APPEAL_KINDS[record.kind] ? record.kind : 'ban';
     const reason = target ? (target.rule_id && target.rule_id !== 'custom' && target.reason && target.reason !== 'not specified' ? target.reason : target.rule_text_snapshot) : null;
     const facts = [
@@ -6915,9 +7057,16 @@ function renderAppeal({ record, user, target, decision }) {
     const body = record.answers.map(a => `\`-\` ${a.question}\n${quoteBlock(clip(a.answer || '(no answer)', 900))}`).join('\n');
     if (body) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(body, 3000)));
     const when = Math.floor(new Date(record.createdAt ?? Date.now()).getTime() / 1000);
-    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(decision ? `-# sent <t:${when}:R> / ${decision}` : `-# sent <t:${when}:R>`));
+    const footnote = decision ? ` / ${decision}` : lapsed ? ` / ${record.lapseNote || 'the punishment ended'} <t:${unix(record.lapsedAt ?? Date.now())}:R>` : '';
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# sent <t:${when}:R>${footnote}`));
     const components = [container];
-    if (!decision) {
+    if (lapsed) {
+        components.push(new ActionRowBuilder().addComponents(
+            ...(record.caseNumber && target?.status !== 'voided' ? [new ButtonBuilder().setCustomId(`appealdecide:void:${record._id}`).setLabel('Void infraction').setStyle(ButtonStyle.Primary)] : []),
+            ...(record.caseNumber ? [new ButtonBuilder().setCustomId(`appealreview:${record._id}`).setLabel('Review').setStyle(ButtonStyle.Secondary)] : []),
+            new ButtonBuilder().setCustomId(`appealdecide:ok:${record._id}`).setLabel('Ok').setStyle(ButtonStyle.Secondary)
+        ));
+    } else if (!decision) {
         components.push(new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId(`appealdecide:accept:${record._id}`).setLabel('Accept').setStyle(ButtonStyle.Success),
             new ButtonBuilder().setCustomId(`appealdecide:deny:${record._id}`).setLabel('Deny').setStyle(ButtonStyle.Danger),
@@ -6935,12 +7084,15 @@ async function handleAppealDecision(interaction) {
     }
     const record = await appealStore.get(id);
     if (!record || record.guildId !== interaction.guildId) return interaction.reply({ content: 'that appeal could not be found.', ephemeral: true });
-    if (record.status !== 'pending' || appealsDeciding.has(id)) {
-        const stale = record.status !== 'pending' && interaction.message ? await interaction.update(await settledAppeal(interaction.guild, record)).then(() => true).catch(() => false) : false;
-        if (stale) return interaction.followUp({ content: `that appeal was already ${record.status}.`, ephemeral: true }).catch(() => null);
-        return interaction.reply({ content: record.status !== 'pending' ? `that appeal was already ${record.status}.` : 'another mod is deciding that appeal right now.', ephemeral: true });
+    const lapseVerdict = ['void', 'ok'].includes(verdict);
+    const open = lapseVerdict ? record.status === 'lapsed' : record.status === 'pending';
+    if (!open || appealsDeciding.has(id)) {
+        const settled = !open && interaction.message ? await interaction.update(await settledAppeal(interaction.guild, record)).then(() => true).catch(() => false) : false;
+        const said = record.status === 'lapsed' ? 'the punishment already ended, so the card was updated. pick again.' : `that appeal was already ${record.status}.`;
+        if (settled) return interaction.followUp({ content: said, ephemeral: true }).catch(() => null);
+        return interaction.reply({ content: !open ? said : 'another mod is deciding that appeal right now.', ephemeral: true });
     }
-    if (step === 'appealdecide' && verdict !== 'accept') {
+    if (step === 'appealdecide' && !['accept', 'void', 'ok'].includes(verdict)) {
         const input = new TextInputBuilder().setCustomId('note').setLabel('Note to the user (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500);
         return interaction.showModal(new ModalBuilder().setCustomId(`appealdeny:${verdict}:${id}`).setTitle(verdict === 'block' ? 'Deny + Block' : 'Deny appeal').addComponents(new ActionRowBuilder().addComponents(input)));
     }
@@ -6955,17 +7107,95 @@ async function handleAppealDecision(interaction) {
 
 const appealsDeciding = new Set();
 
+async function closeLapsedAppeal(interaction, record, verdict) {
+    const guild = interaction.guild;
+    const kind = APPEAL_KINDS[record.kind] ? record.kind : 'ban';
+    const voiding = verdict === 'void';
+    if (voiding && supabase && record.caseNumber) {
+        await supabase.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: 'appeal accepted after the punishment ended' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
+    }
+    const status = voiding ? 'cleared' : 'closed';
+    await appealStore.update(record._id, { status, decidedBy: interaction.user.id, decidedAt: new Date() });
+    const [user, target] = await Promise.all([
+        client.users.fetch(record.userId).catch(() => null),
+        supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
+    ]);
+    let dmSent = false;
+    if (voiding && user) {
+        const text = `Your appeal to **${plainText(guild.name)}**: the ${kind === 'ban' ? 'ban' : 'mute'} had already ended, and the mods have cleared it from your record.`;
+        dmSent = await user.send({ flags: V2_FLAG, components: [containerHeader(new ContainerBuilder(), text, guild.iconURL?.({ extension: 'png', size: 256 }) ?? okiteIcon())], allowedMentions: { parse: [] } }).then(() => true).catch(() => false);
+    }
+    const decision = voiding ? `infraction voided by ${interaction.user.username}${dmSent ? '' : ' / could not DM them'}` : `closed by ${interaction.user.username} / infraction kept`;
+    await interaction.editReply(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(() => interaction.message?.edit(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(err => console.error('appeal update error:', err.message)));
+    logInBackground(guild, {
+        title: `${kind} appeal ${voiding ? 'cleared after the punishment ended' : 'closed after the punishment ended'}${record.caseNumber ? ` / infraction #${record.caseNumber}` : ''}`,
+        kind: 'moderation',
+        color: voiding ? COLORS.good : COLORS.muted,
+        fields: [
+            { name: 'user', value: user ? who(user) : `<@${record.userId}>`, inline: true },
+            { name: 'moderator', value: who(interaction.user), inline: true },
+            { name: 'infraction', value: voiding ? 'voided' : 'kept', inline: true }
+        ]
+    });
+}
+
+async function reviewAppealCase(interaction) {
+    const perms = interaction.memberPermissions;
+    if (!(perms?.has(PermissionFlagsBits.BanMembers) || perms?.has(PermissionFlagsBits.Administrator))) return interaction.reply({ content: 'you need Ban Members to decide appeals.', ephemeral: true });
+    const record = await appealStore.get(interaction.customId.split(':')[1]);
+    if (!record?.caseNumber || record.guildId !== interaction.guildId || !supabase) return interaction.reply({ content: 'there is no infraction to show for that appeal.', ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    const row = await getInfraction(interaction.guildId, record.caseNumber);
+    return interaction.editReply(row ? await renderInfractionCard({ guild: interaction.guild, row }) : `infraction #${record.caseNumber} not found.`);
+}
+
+async function punishmentEnded(guild, record) {
+    if (record.kind === 'ban') {
+        const ban = await guild.bans.fetch({ user: record.userId, force: true }).catch(err => (err.code === 10026 ? null : undefined));
+        return ban === null ? 'they were unbanned before anyone answered' : null;
+    }
+    const member = await guild.members.fetch(record.userId).catch(err => (err.code === 10007 ? null : undefined));
+    if (member === undefined) return null;
+    if (member && member.communicationDisabledUntilTimestamp > Date.now()) return null;
+    if (!member && supabase && record.caseNumber) {
+        const row = await getInfraction(guild.id, record.caseNumber);
+        if (!row?.expires_at || new Date(row.expires_at).getTime() > Date.now()) return null;
+    }
+    return 'the mute ended before anyone answered';
+}
+
+async function sweepLapsedAppeals() {
+    for (const record of await appealStore.pendingTimed()) {
+        const guild = client.guilds.cache.get(record.guildId);
+        if (!guild || !record.messageId) continue;
+        const note = await punishmentEnded(guild, record).catch(() => null);
+        if (!note) continue;
+        const [user, target, channel] = await Promise.all([
+            client.users.fetch(record.userId).catch(() => null),
+            supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null,
+            guild.channels.fetch(record.channelId).catch(() => null)
+        ]);
+        const ended = target?.expires_at && new Date(target.expires_at).getTime() <= Date.now() ? new Date(target.expires_at) : new Date();
+        const lapsed = { ...record, status: 'lapsed', lapsedAt: ended, lapseNote: note };
+        await appealStore.update(record._id, { status: 'lapsed', lapsedAt: ended, lapseNote: note });
+        await channel?.messages.edit(record.messageId, renderAppeal({ record: lapsed, user, target })).catch(err => console.error('lapsed appeal edit error:', err.message));
+    }
+}
+setInterval(() => sweepLapsedAppeals().catch(err => console.error('lapsed appeal sweep error:', err.message)), 5 * 60 * 1000).unref();
+
 async function settledAppeal(guild, record) {
     const [user, target] = await Promise.all([
         client.users.fetch(record.userId).catch(() => null),
         supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
     ]);
+    if (record.status === 'lapsed') return renderAppeal({ record, user, target, decision: null });
     const by = record.decidedBy ? (await client.users.fetch(record.decidedBy).catch(() => null))?.username ?? record.decidedBy : null;
     const decision = `${record.status}${by ? ` by ${by}` : ''}${record.decisionNote ? ` / note: ${clip(record.decisionNote, 200)}` : ''}`;
     return renderAppeal({ record, user, target, decision });
 }
 
 async function decideAppeal(interaction, record, step, verdict) {
+    if (verdict === 'void' || verdict === 'ok') return closeLapsedAppeal(interaction, record, verdict);
     const kind = APPEAL_KINDS[record.kind] ? record.kind : 'ban';
     const accepting = verdict === 'accept';
     const blocking = verdict === 'block';
@@ -7026,7 +7256,7 @@ function alreadySet(interaction, content) {
 
 const describeExtras = {
     watchdog: (c) => c.enabled
-        ? `watchdog is on: the same message (with a link, a file, or 20+ characters) in ${c.channels} channels within ${c.seconds}s gets the account timed out for ${c.mute} and the copies deleted.`
+        ? `watchdog is on: the same message (with a link, a file, or 20+ characters) in ${c.channels} channels within ${c.seconds}s gets the account ${c.action === 'kick' ? 'kicked' : c.action === 'softban' ? 'softbanned (their messages from the last day removed)' : c.action === 'ban' ? `banned ${parseDuration(c.mute)?.permanent ? 'permanently' : `for ${c.mute}`}` : `timed out for ${c.mute}`} and the copies deleted.`
         : 'watchdog is off. turn it on with `/watchdog enabled:true`.',
     honeypot: (h) => h.channelId
         ? `honeypot is <#${h.channelId}>: anyone who is not staff and posts there gets ${h.action === 'mute' ? 'timed out for 1 day' : `${h.action === 'ban' ? 'banned' : 'softbanned'}, which removes their messages from the last day`}.`
@@ -7112,6 +7342,7 @@ function docStore(Model, name) {
 const ticketStore = docStore(Ticket, 'tickets');
 const noteStore = docStore(Note, 'notes');
 const tempRoleStore = docStore(TempRole, 'temproles');
+const departureStore = docStore(Departure, 'departures');
 
 const MODMAIL_UPLOAD_BYTES = 10 * 1024 * 1024;
 const modmailPrompted = new Map();

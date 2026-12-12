@@ -115,7 +115,8 @@ const commands = [
         .addBooleanOption(o => o.setName("enabled").setDescription("on or off (no option shows the state)"))
         .addIntegerOption(o => o.setName("channels").setDescription("how many channels the same message has to hit (2 to 10, default 3)").setMinValue(2).setMaxValue(10))
         .addIntegerOption(o => o.setName("seconds").setDescription("within how many seconds (5 to 300, default 30)").setMinValue(5).setMaxValue(300))
-        .addStringOption(o => o.setName("mute").setDescription("how long the timeout is, like 1h or 1d (default 1d)").setMaxLength(10)),
+        .addStringOption(o => o.setName("mute").setDescription("how long the timeout or ban lasts, like 1h, 1d or perm (default 1d)").setMaxLength(10))
+        .addStringOption(o => o.setName("action").setDescription("what happens to the account (default mute)").addChoices({ name: "mute", value: "mute" }, { name: "softban", value: "softban" }, { name: "kick", value: "kick" }, { name: "ban", value: "ban" })),
 
     new SlashCommandBuilder()
         .setName("honeypot")
