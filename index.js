@@ -192,6 +192,8 @@ const QUIPS = {
 };
 const selfReply = () => pick(QUIPS.okite);
 
+const isV2Message = (message) => Boolean(message?.flags?.has?.(MessageFlags.IsComponentsV2) || message?.components?.some?.(c => c.type === ComponentType.Container));
+
 async function infractionGuard(interaction, row) {
     if (row.target_user_id === interaction.user.id && interaction.guild?.ownerId !== interaction.user.id) return pick(QUIPS.self);
     return outranked(interaction, row.target_user_id);
@@ -4305,7 +4307,7 @@ async function handleInteraction(interaction) {
 
     if (interaction.isButton() && /^ban_(keep|remove):/.test(interaction.customId)) {
         const [action, caseNumber] = interaction.customId.split(':');
-        await interaction.deferUpdate();
+        interaction.deferUpdate().catch(err => console.error('archive prompt acknowledgement error:', err.message));
         let note = `archive kept (infraction #${caseNumber}), decided by ${interaction.user}.`;
         if (action === 'ban_remove') {
             const { data: row } = await supabase.from('infractions').select('evidence_urls').eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber)).maybeSingle();
@@ -4319,21 +4321,16 @@ async function handleInteraction(interaction) {
             await supabase.from('infractions').update({ evidence_urls: evidence.filter(r => !r.startsWith('msg:')) }).eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber));
             note = `archived files removed (${removed} post${removed === 1 ? '' : 's'}, infraction #${caseNumber}), decided by ${interaction.user}.`;
         }
-        const container = interaction.message?.components?.[0]?.type === ComponentType.Container;
+        const container = isV2Message(interaction.message);
         const edit = container ? { flags: V2_FLAG, components: [noticeContainer(note)] } : { content: note, embeds: [], components: [], allowedMentions: { parse: [] } };
-        try {
-            return await interaction.editReply(edit);
-        } catch (err) {
-            console.error('archive prompt edit error:', err.message);
-            return interaction.message?.edit(edit).catch(e => console.error('archive prompt fallback edit error:', e.message));
-        }
+        return interaction.message?.edit(edit).catch(err => console.error('archive prompt edit error:', err.message));
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('ban_')) {
         const [action, id] = interaction.customId.split(':');
         await interaction.deferUpdate();
         const pending = supabase ? await claimPendingBan(id) : null;
-        const containerPrompt = interaction.message?.components?.[0]?.type === ComponentType.Container;
+        const containerPrompt = isV2Message(interaction.message);
         if (!pending || pending.guild_id !== interaction.guildId) {
             const note = 'this prompt was already handled or has expired.';
             return interaction.editReply(containerPrompt ? { flags: V2_FLAG, components: [noticeContainer(note)] } : { content: note, components: [] });
@@ -4926,7 +4923,7 @@ const COMMAND_WORDS = {
     kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage',
     userdms: 'userdms', dms: 'userdms', watchdog: 'watchdog', honeypot: 'honeypot', appeals: 'appeals', appeal: 'appeals', modrole: 'modrole', perms: 'perms', role: 'role', roles: 'roles', modmail: 'modmail', mm: 'modmail', reply: 'reply', r: 'reply', sreply: 'sreply', sr: 'sreply', areply: 'sreply', ar: 'sreply', modreply: 'modreply', mr: 'modreply', close: 'close', serverinfo: 'serverinfo', si: 'serverinfo', server: 'serverinfo', guildinfo: 'serverinfo', whois: 'whois', userinfo: 'whois', ui: 'whois', note: 'note', notes: 'note', modstats: 'modstats', voice: 'voice', move: 'voice', joingate: 'joingate', gate: 'joingate', lockdown: 'lockdown', setlog: 'setlog', logchannels: 'logchannels', prefix: 'prefix', autopurge: 'autopurge', autocorrect: 'autocorrect', requirerule: 'requirerule', messagelogs: 'messagelogs', bancleanup: 'bancleanup', timezone: 'timezone', tz: 'timezone',
     audit: 'security-audit', securityaudit: 'security-audit', 'security-audit': 'security-audit', obliterate: 'obliterate',
-    rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
+    rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', warn: 'warn', unwarn: 'unwarn', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
     alias: 'alias', aliases: 'alias'
 };
 const INFRACTION_SUBS = { view: 'view', show: 'view', user: 'user', history: 'user', list: 'user', moderator: 'moderator', mod: 'moderator', recent: 'recent', latest: 'recent', add: 'add', new: 'add', edit: 'edit', void: 'void', delete: 'delete', del: 'delete', remove: 'delete', rm: 'delete', restore: 'restore', unvoid: 'restore' };
@@ -4967,7 +4964,7 @@ const prefixCache = new Map();
 const HELP_GROUPS = [
     ['moderation', ['ban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage']],
     ['members', ['whois', 'note', 'modmail', 'reply', 'close', 'modstats']],
-    ['infractions', ['infraction', 'alias']],
+    ['infractions', ['infraction', 'warn', 'unwarn', 'alias']],
     ['server', ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'joingate', 'appeals', 'modrole', 'bancleanup', 'timezone', 'rule', 'perms']],
     ['utility', ['ping', 'help', 'serverinfo', 'roles', 'security-audit']]
 ];
@@ -5045,20 +5042,34 @@ function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: se
     return { flags: V2_FLAG, components };
 }
 
+const ALIAS_SYNTAX = { history: { base: 'infraction', syntax: 'history <user>' } };
+
+function helpFor(word) {
+    const special = ALIAS_SYNTAX[word];
+    const name = special?.base ?? (COMMAND_HELP[word] ? word : COMMAND_WORDS[word]);
+    if (!name) return null;
+    const own = COMMAND_HELP[name];
+    const h = own ?? Object.values(COMMAND_HELP).find(e => e.syntax.split('\n').some(l => l.split(' ')[0] === name));
+    if (!h) return null;
+    const rename = (l) => (l.split(' ')[0] === name && word !== name ? `${word}${l.slice(name.length)}` : l);
+    const lines = special ? [special.syntax] : h.syntax.split('\n').filter(l => (own && word === name) || l.split(' ')[0] === name).map(rename);
+    return { h, title: word, aliasOf: word !== name ? name : null, syntax: lines.join('\n') };
+}
+
 function renderHelp(prefix, wanted) {
     return USE_CONTAINERS ? renderHelpContainer(prefix, wanted) : renderHelpEmbed(prefix, wanted);
 }
 
 function renderHelpContainer(prefix, wanted) {
     const word = String(wanted || '').trim().toLowerCase().replace(/^[!?./]/, '');
-    const name = COMMAND_HELP[word] ? word : COMMAND_WORDS[word];
+    const found = word ? helpFor(word) : null;
     const container = new ContainerBuilder();
     const quote = (lines) => lines.map(l => `> ${l}`).join('\n');
-    if (name && COMMAND_HELP[name]) {
-        const h = COMMAND_HELP[name];
+    if (found) {
+        const { h } = found;
         const [label, ...details] = h.desc.split('\n');
-        containerHeader(container, [`## ${prefix}${name}`, label, quote(details)].join('\n'), okiteIcon());
-        const syntax = `${prefix}${h.syntax.replace(/\n/g, `\n${prefix}`)}`;
+        containerHeader(container, [`## ${prefix}${found.title}`, ...(found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), label, quote(details)].join('\n'), okiteIcon());
+        const syntax = `${prefix}${found.syntax.replace(/\n/g, `\n${prefix}`)}`;
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Syntax**\n${codeBlock(syntax)}\n> **needs:** ${h.perm}`));
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# <> required, [] optional'));
         return { flags: V2_FLAG, components: [container] };
@@ -5073,13 +5084,13 @@ function renderHelpContainer(prefix, wanted) {
 
 function renderHelpEmbed(prefix, wanted) {
     const word = String(wanted || '').trim().toLowerCase().replace(/^[!?./]/, '');
-    const name = COMMAND_HELP[word] ? word : COMMAND_WORDS[word];
+    const found = word ? helpFor(word) : null;
     const embed = new EmbedBuilder().setColor(COLORS.brand);
-    if (name && COMMAND_HELP[name]) {
-        const h = COMMAND_HELP[name];
+    if (found) {
+        const { h } = found;
         const [label, ...details] = h.desc.split('\n');
-        const lines = [[label, ...details.map(l => `> ${l}`)].join('\n'), '', `**Syntax**\n\`\`\`\n${prefix}${h.syntax.replace(/\n/g, `\n${prefix}`)}\n\`\`\``, `> **needs:** ${h.perm}`];
-        return { embeds: [embed.setTitle(`${prefix}${name}`).setDescription(lines.join('\n')).setFooter({ text: '<> required, [] optional' })] };
+        const lines = [...(found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), [label, ...details.map(l => `> ${l}`)].join('\n'), '', `**Syntax**\n\`\`\`\n${prefix}${found.syntax.replace(/\n/g, `\n${prefix}`)}\n\`\`\``, `> **needs:** ${h.perm}`];
+        return { embeds: [embed.setTitle(`${prefix}${found.title}`).setDescription(lines.join('\n')).setFooter({ text: '<> required, [] optional' })] };
     }
     const body = HELP_GROUPS.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
     embed.setTitle('available commands').setDescription(`> use \`${prefix}help <command>\` for details. every command also works as a slash command.\n\n${body}`);
@@ -6045,6 +6056,11 @@ async function runPrefixMessage(message) {
     }
     if (!command) return;
     if (command === 'history') { command = 'infraction'; argText = `user ${argText}`.trim(); }
+    if (command === 'warn') { command = 'infraction'; argText = `add ${argText}`.trim(); }
+    if (command === 'unwarn') {
+        command = 'infraction';
+        argText = `void ${argText}${/^#?\d+$/.test(argText) ? ' no reason given' : ''}`.trim().replace(/^void #/, 'void ');
+    }
     const lacking = missingCommandPerm(perms, command);
     if (lacking) return reply(`you need **${lacking}** to use \`${PREFIX}${command}\`.`);
     message.__corrections = corrections;

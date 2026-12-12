@@ -155,6 +155,18 @@ module.exports = {
         desc: 'unlocks a channel.\nsend messages is restored for the roles `lock` recorded. [#channel] defaults to the current one.',
         perm: 'Manage Channels'
     },
+    warn: {
+        summary: 'warn a member (same as infraction add)',
+        syntax: 'warn <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]',
+        desc: 'records a warning on the member and DMs them, exactly like `infraction add`. works as a reply to their message too.',
+        perm: 'Manage Messages'
+    },
+    unwarn: {
+        summary: 'void a warning (same as infraction void)',
+        syntax: 'unwarn <id> [reason] [--silent] [--mn <note>]',
+        desc: 'voids an infraction so it stops counting, exactly like `infraction void`. the reason is optional here.',
+        perm: 'Manage Messages'
+    },
     infraction: {
         summary: 'view and manage recorded infractions',
         syntax: 'infraction\ninfraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
