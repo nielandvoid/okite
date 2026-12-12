@@ -5,6 +5,12 @@ module.exports = {
         desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--silent` / `-s` — suppress DM\n`--modnote` / `--mn` — append DM note\n`--rule` — associate rule ID\ndefault duration: `permanent`\ncleanup policy: `bancleanup`\nreply-targeting supported.',
         perm: 'Ban Members'
     },
+    massban: {
+        summary: 'ban several users at once',
+        syntax: 'massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]',
+        desc: 'bans 2 to 25 users with the same reason. asks for confirmation.\neach ban works like `ban` and gets its own infraction, DM and transcript. the reply lists what happened to each user.',
+        perm: 'Ban Members'
+    },
     kick: {
         summary: 'kick a user',
         syntax: 'kick <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
@@ -171,6 +177,12 @@ module.exports = {
         summary: 'void a warn',
         syntax: 'unwarn <id> [reason] [--silent] [--mn <note>]',
         desc: 'voids an infraction so it stops counting. the reason is optional here. alias for `infraction void`.',
+        perm: 'Manage Messages'
+    },
+    warns: {
+        summary: 'view infractions',
+        syntax: 'warns <id>',
+        desc: 'opens one infraction by its number. alias for `infraction view`.',
         perm: 'Manage Messages'
     },
     infraction: {
