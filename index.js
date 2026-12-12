@@ -3500,7 +3500,7 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'help') {
             if (!isMod) return interaction.reply({ content: 'you need **Manage Messages** to use this command.', ephemeral: true });
-            return interaction.reply({ ...renderHelp(await getPrefix(guildId), options.getString('command')), ephemeral: true });
+            return interaction.reply({ ...renderHelp(await getPrefix(guildId), options.getString('command'), await getAliases(guildId)), ephemeral: true });
         }
 
         if (commandName === 'security-audit') {
@@ -5072,19 +5072,30 @@ function helpFor(word) {
     return { h, title: word, aliasOf: word !== name ? name : null, syntax: lines.join('\n') };
 }
 
-function renderHelp(prefix, wanted) {
-    return USE_CONTAINERS ? renderHelpContainer(prefix, wanted) : renderHelpEmbed(prefix, wanted);
+function aliasHelp(prefix, word, template) {
+    const [first, second] = String(template).toLowerCase().split(/\s+/);
+    const sub = { 'infraction add': 'warn', 'infraction void': 'unwarn' }[`${COMMAND_WORDS[first] ?? first} ${INFRACTION_SUBS[second] ?? second}`];
+    const base = helpFor(sub ?? first);
+    if (!base) return null;
+    const slots = [...String(template).matchAll(/<[^>]+>|\$([1-9*])/g)].map(m => (m[1] ? (m[1] === '*' ? '[more...]' : `<arg${m[1]}>`) : m[0]));
+    const open = !/\$\*|<[^>]+\.\.\.>/.test(template);
+    const syntax = [word, ...slots, ...(open ? ['[more...]'] : [])].join(' ');
+    return { h: base.h, title: word, note: `server alias for \`${prefix}${template}\``, syntax };
 }
 
-function renderHelpContainer(prefix, wanted) {
+function renderHelp(prefix, wanted, aliases = null) {
+    return USE_CONTAINERS ? renderHelpContainer(prefix, wanted, aliases) : renderHelpEmbed(prefix, wanted, aliases);
+}
+
+function renderHelpContainer(prefix, wanted, aliases = null) {
     const word = String(wanted || '').trim().toLowerCase().replace(/^[!?./]/, '');
-    const found = word ? helpFor(word) : null;
+    const found = word ? (helpFor(word) ?? (aliases?.has(word) ? aliasHelp(prefix, word, aliases.get(word)) : null)) : null;
     const container = new ContainerBuilder();
     const quote = (lines) => lines.map(l => `> ${l}`).join('\n');
     if (found) {
         const { h } = found;
         const [label, ...details] = h.desc.split('\n');
-        containerHeader(container, [`## ${prefix}${found.title}`, ...(found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), label, quote(details)].join('\n'), okiteIcon());
+        containerHeader(container, [`## ${prefix}${found.title}`, ...(found.note ? [`-# ${found.note}`] : found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), label, quote(details)].join('\n'), okiteIcon());
         const syntax = `${prefix}${found.syntax.replace(/\n/g, `\n${prefix}`)}`;
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Syntax**\n${codeBlock(syntax)}\n> **needs:** ${h.perm}`));
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# <> required, [] optional'));
@@ -5092,23 +5103,25 @@ function renderHelpContainer(prefix, wanted) {
     }
     container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(`attachment://${BANNER_NAME}`)));
     containerHeader(container, `## available commands\n> use \`${prefix}help <command>\` for details. every command also works as a slash command.`, okiteIcon());
-    const body = HELP_GROUPS.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
+    const groups = [...HELP_GROUPS, ...(aliases?.size ? [['server aliases', [...aliases.keys()].sort()]] : [])];
+    const body = groups.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(body));
     if (word) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# no command called "${word.slice(0, 30)}"`));
     return { flags: V2_FLAG, components: [container], files: [bannerFile()] };
 }
 
-function renderHelpEmbed(prefix, wanted) {
+function renderHelpEmbed(prefix, wanted, aliases = null) {
     const word = String(wanted || '').trim().toLowerCase().replace(/^[!?./]/, '');
-    const found = word ? helpFor(word) : null;
+    const found = word ? (helpFor(word) ?? (aliases?.has(word) ? aliasHelp(prefix, word, aliases.get(word)) : null)) : null;
     const embed = new EmbedBuilder().setColor(COLORS.brand);
     if (found) {
         const { h } = found;
         const [label, ...details] = h.desc.split('\n');
-        const lines = [...(found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), [label, ...details.map(l => `> ${l}`)].join('\n'), '', `**Syntax**\n\`\`\`\n${prefix}${found.syntax.replace(/\n/g, `\n${prefix}`)}\n\`\`\``, `> **needs:** ${h.perm}`];
+        const lines = [...(found.note ? [`-# ${found.note}`] : found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), [label, ...details.map(l => `> ${l}`)].join('\n'), '', `**Syntax**\n\`\`\`\n${prefix}${found.syntax.replace(/\n/g, `\n${prefix}`)}\n\`\`\``, `> **needs:** ${h.perm}`];
         return { embeds: [embed.setTitle(`${prefix}${found.title}`).setDescription(lines.join('\n')).setFooter({ text: '<> required, [] optional' })] };
     }
-    const body = HELP_GROUPS.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
+    const groups = [...HELP_GROUPS, ...(aliases?.size ? [['server aliases', [...aliases.keys()].sort()]] : [])];
+    const body = groups.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
     embed.setTitle('available commands').setDescription(`> use \`${prefix}help <command>\` for details. every command also works as a slash command.\n\n${body}`);
     if (word) embed.setFooter({ text: `no command called "${word.slice(0, 30)}"` });
     return { embeds: [embed] };
@@ -6107,7 +6120,7 @@ async function runPrefixMessage(message) {
 
     if (command === 'help') {
         if (!isMod) return;
-        return message.reply({ ...renderHelp(PREFIX, rest[0]), allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+        return message.reply({ ...renderHelp(PREFIX, rest[0], aliases), allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
     }
 
     if (command === 'cite') {

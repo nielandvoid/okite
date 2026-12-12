@@ -164,13 +164,13 @@ module.exports = {
     warn: {
         summary: 'warn a member (same as infraction add)',
         syntax: 'warn <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]',
-        desc: 'records a warning on the member and DMs them, exactly like `infraction add`. works as a reply to their message too.',
+        desc: 'records a warning on the member and DMs them. works as a reply to their message too. alias for `infraction add`.',
         perm: 'Manage Messages'
     },
     unwarn: {
         summary: 'void a warning (same as infraction void)',
         syntax: 'unwarn <id> [reason] [--silent] [--mn <note>]',
-        desc: 'voids an infraction so it stops counting, exactly like `infraction void`. the reason is optional here.',
+        desc: 'voids an infraction so it stops counting. the reason is optional here. alias for `infraction void`.',
         perm: 'Manage Messages'
     },
     infraction: {
@@ -296,7 +296,7 @@ module.exports = {
     help: {
         summary: 'list every command, or explain one',
         syntax: 'help [command]',
-        desc: 'lists the commands.\nevery command is listed by group, or with [command], its syntax, description and required permission.',
+        desc: 'lists the commands.\nevery command is listed by group, along with the server\'s own aliases. with [command], it shows that command\'s syntax, description and required permission, and an alias shows what it runs.',
         perm: 'Manage Messages'
     }
 };
