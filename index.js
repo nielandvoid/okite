@@ -28,6 +28,7 @@ const {
     ComponentType,
     MessageReferenceType,
     ChannelType,
+    Status,
     Routes
 } = require("discord.js"); require("dotenv").config();
 const zlib = require('zlib');
@@ -9313,7 +9314,17 @@ const server = interactionPublicKey
     ? createInteractionServer(interactionPublicKey, { onInteraction: receiveHttpInteraction, onRequest: healthCheck })
     : http.createServer(healthCheck);
 server.listen(PORT, () => console.log(`http server listening on port ${PORT}`));
+const gatewayLoginStarted = Date.now();
+console.log('gateway login started');
+const gatewayLoginWatch = setInterval(() => {
+    const elapsed = Math.round((Date.now() - gatewayLoginStarted) / 1000);
+    const status = Status[client.ws.status] ?? client.ws.status;
+    const shards = [...client.ws.shards.values()].map(shard => `${shard.id}=${Status[shard.status] ?? shard.status}`).join(', ');
+    console.warn(`gateway pending ${elapsed}s / ${status} / shards ${shards || 'none'}`);
+}, 15_000).unref();
+client.once(Events.ClientReady, () => clearInterval(gatewayLoginWatch));
 login().catch(err => {
+    clearInterval(gatewayLoginWatch);
     console.error('login failed:', err.message);
     if (!interactionPublicKey) process.exit(1);
 });
