@@ -36,7 +36,6 @@ const http = require('http');
 const PORT = process.env.PORT || 3000;
 const { createInteractionServer, sendInteraction } = require('./interaction-prototype');
 const interactionPublicKey = process.env.DISCORD_INTERACTION_PUBLIC_KEY;
-const inlineCommands = new Set(['help', 'logchannels']);
 const healthCheck = (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return res.writeHead(405).end();
     res.end('okite online');
@@ -60,12 +59,16 @@ const clientOptions = {
 };
 function authInteractionRequests(c) {
     const request = c.rest.request.bind(c.rest);
-    c.rest.request = (options) => {
-        const inline = inlineInteraction.getStore();
+    c.rest.request = async (options) => {
+        const inline = pendingHttpInteractions.get(options.fullRoute) ?? inlineInteraction.getStore();
         if (inline && inline.route === options.fullRoute) {
+            const plan = httpInteractionResponse(options.body, options.files);
             clearTimeout(inline.timer);
-            sendInteraction(inline.res, options.body);
-            return Promise.resolve();
+            if (!sendInteraction(inline.res, plan.initial)) throw new Error('interaction response already sent');
+            if (plan.edit) {
+                await c.rest.patch(inline.original, { auth: false, body: plan.edit, files: options.files });
+            }
+            return;
         }
         const appId = c.application?.id ?? process.env.CLIENT_ID;
         const route = String(options.fullRoute || '');
@@ -105,6 +108,17 @@ const rules = require('./rules.json')
 const fs = require('fs');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const inlineInteraction = new AsyncLocalStorage();
+const pendingHttpInteractions = new Map();
+
+function httpInteractionResponse(body, files) {
+    if (!files?.length) return { initial: body };
+    const { flags, ...data } = body.data;
+    const ephemeral = (flags ?? 0) & MessageFlags.Ephemeral;
+    return {
+        initial: body.type === 7 ? { type: 6 } : { type: 5, data: { flags: ephemeral } },
+        edit: { ...data, ...(flags === undefined ? {} : { flags: flags & ~MessageFlags.Ephemeral }) }
+    };
+}
 
 function receiveHttpInteraction(interaction, res) {
     const { type, data, id, token, application_id: appId } = interaction ?? {};
@@ -114,20 +128,27 @@ function receiveHttpInteraction(interaction, res) {
 
     const command = type === 2 && data.type === 1 ? data.name : null;
     const reply = (content) => sendInteraction(res, { type: 4, data: { content, flags: MessageFlags.Ephemeral } });
-    if (command === 'ping') {
-        return reply(`http: ok\ngateway: ${client.isReady() ? `${Math.round(client.ws.ping)} ms` : 'offline'}`);
-    }
     if (!client.isReady()) {
+        if (command === 'ping') return reply('gateway: offline\nhttp: ok');
         if (type === 4) return sendInteraction(res, { type: 8, data: { choices: [] } });
         return reply('gateway offline.');
     }
-    if (inlineCommands.has(command)) {
-        const timer = setTimeout(() => reply('command timed out.'), 2200).unref();
-        return inlineInteraction.run({ route: Routes.interactionCallback(id, token), res, timer },
-            () => client.actions.InteractionCreate.handle(interaction));
-    }
-    res.writeHead(202).end();
-    client.actions.InteractionCreate.handle(interaction);
+    const timer = setTimeout(() => {
+        if (type === 4) sendInteraction(res, { type: 8, data: { choices: [] } });
+        else reply('command timed out.');
+    }, 2500).unref();
+    const response = {
+        route: Routes.interactionCallback(id, token),
+        original: Routes.webhookMessage(appId, token, '@original'),
+        res,
+        timer
+    };
+    pendingHttpInteractions.set(response.route, response);
+    res.once('close', () => {
+        clearTimeout(timer);
+        pendingHttpInteractions.delete(response.route);
+    });
+    return inlineInteraction.run(response, () => client.actions.InteractionCreate.handle(interaction));
 }
 let config = require('./config.json');
 
@@ -3517,8 +3538,7 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'help') {
             if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
-            const help = renderHelp(await getPrefix(guildId), options.getString('command'), await getAliases(guildId), !inlineInteraction.getStore());
-            return interaction.reply({ ...help, ephemeral: true });
+            return interaction.reply({ ...renderHelp(await getPrefix(guildId), options.getString('command'), await getAliases(guildId)), ephemeral: true });
         }
 
         if (commandName === 'security-audit') {
@@ -3536,6 +3556,7 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'ping') {
             const started = Date.now();
+            const viaHttp = inlineInteraction.getStore()?.route === Routes.interactionCallback(interaction.id, interaction.token);
             await interaction.reply({ content: 'pinging…', ephemeral: true });
             const apiMs = Date.now() - started;
 
@@ -3556,11 +3577,12 @@ async function handleInteraction(interaction) {
             const ws = client.ws?.ping;
             const lines = [
                 `**websocket:** ${typeof ws === 'number' && ws >= 0 ? `${Math.round(ws)} ms` : 'not measured yet'}`,
-                `**api:** ${apiMs} ms`,
+                ...(!viaHttp ? [`**api:** ${apiMs} ms`] : []),
                 ...(supabaseMs ? [`**supabase:** ${supabaseMs}`] : []),
                 ...(mongoMs ? [`**mongodb:** ${mongoMs}`] : []),
                 ...(!supabaseMs && !mongoMs ? ['**database:** not configured'] : []),
-                `**uptime:** ${formatDuration(process.uptime() * 1000)}`
+                `**uptime:** ${formatDuration(process.uptime() * 1000)}`,
+                ...(viaHttp ? [`**http ack:** ${apiMs} ms`, 'http: ok'] : [])
             ];
             return interaction.editReply(lines.join('\n')).catch(err => console.error(`ping edit failed after ${Date.now() - started}ms:`, err?.message || err));
         }
@@ -5114,11 +5136,11 @@ function aliasHelp(prefix, word, template) {
     return { h: base.h, title: word, note: `server alias for \`${prefix}${template}\``, syntax };
 }
 
-function renderHelp(prefix, wanted, aliases = null, includeBanner = true) {
-    return USE_CONTAINERS ? renderHelpContainer(prefix, wanted, aliases, includeBanner) : renderHelpEmbed(prefix, wanted, aliases);
+function renderHelp(prefix, wanted, aliases = null) {
+    return USE_CONTAINERS ? renderHelpContainer(prefix, wanted, aliases) : renderHelpEmbed(prefix, wanted, aliases);
 }
 
-function renderHelpContainer(prefix, wanted, aliases, includeBanner) {
+function renderHelpContainer(prefix, wanted, aliases = null) {
     const word = String(wanted || '').trim().toLowerCase().replace(/^[!?./]/, '');
     const found = word ? (helpFor(word) ?? (aliases?.has(word) ? aliasHelp(prefix, word, aliases.get(word)) : null)) : null;
     const container = new ContainerBuilder();
@@ -5132,13 +5154,13 @@ function renderHelpContainer(prefix, wanted, aliases, includeBanner) {
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# <> required, [] optional'));
         return { flags: V2_FLAG, components: [container] };
     }
-    if (includeBanner) container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(`attachment://${BANNER_NAME}`)));
+    container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(`attachment://${BANNER_NAME}`)));
     containerHeader(container, `## available commands\n> use \`${prefix}help <command>\` for details. every command also works as a slash command.`, okiteIcon());
     const groups = [...HELP_GROUPS, ...(aliases?.size ? [['server aliases', [...aliases.keys()].sort()]] : [])];
     const body = groups.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(body));
     if (word) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# no command called "${word.slice(0, 30)}"`));
-    return { flags: V2_FLAG, components: [container], ...(includeBanner ? { files: [bannerFile()] } : {}) };
+    return { flags: V2_FLAG, components: [container], files: [bannerFile()] };
 }
 
 function renderHelpEmbed(prefix, wanted, aliases = null) {
