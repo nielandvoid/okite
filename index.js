@@ -3535,7 +3535,8 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'help') {
             if (!isMod) return interaction.reply({ content: 'you need **Manage Messages** to use this command.', ephemeral: true });
-            return interaction.reply({ ...renderHelp(await getPrefix(guildId), options.getString('command'), await getAliases(guildId)), ephemeral: true });
+            const help = renderHelp(await getPrefix(guildId), options.getString('command'), await getAliases(guildId), !inlineInteraction.getStore());
+            return interaction.reply({ ...help, ephemeral: true });
         }
 
         if (commandName === 'security-audit') {
@@ -5132,11 +5133,11 @@ function aliasHelp(prefix, word, template) {
     return { h: base.h, title: word, note: `server alias for \`${prefix}${template}\``, syntax };
 }
 
-function renderHelp(prefix, wanted, aliases = null) {
-    return USE_CONTAINERS ? renderHelpContainer(prefix, wanted, aliases) : renderHelpEmbed(prefix, wanted, aliases);
+function renderHelp(prefix, wanted, aliases = null, includeBanner = true) {
+    return USE_CONTAINERS ? renderHelpContainer(prefix, wanted, aliases, includeBanner) : renderHelpEmbed(prefix, wanted, aliases);
 }
 
-function renderHelpContainer(prefix, wanted, aliases = null) {
+function renderHelpContainer(prefix, wanted, aliases, includeBanner) {
     const word = String(wanted || '').trim().toLowerCase().replace(/^[!?./]/, '');
     const found = word ? (helpFor(word) ?? (aliases?.has(word) ? aliasHelp(prefix, word, aliases.get(word)) : null)) : null;
     const container = new ContainerBuilder();
@@ -5150,13 +5151,13 @@ function renderHelpContainer(prefix, wanted, aliases = null) {
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# <> required, [] optional'));
         return { flags: V2_FLAG, components: [container] };
     }
-    container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(`attachment://${BANNER_NAME}`)));
+    if (includeBanner) container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(`attachment://${BANNER_NAME}`)));
     containerHeader(container, `## available commands\n> use \`${prefix}help <command>\` for details. every command also works as a slash command.`, okiteIcon());
     const groups = [...HELP_GROUPS, ...(aliases?.size ? [['server aliases', [...aliases.keys()].sort()]] : [])];
     const body = groups.map(([group, names]) => `**${group}**\n${names.map(n => `\`${n}\``).join(' ')}`).join('\n\n');
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(body));
     if (word) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# no command called "${word.slice(0, 30)}"`));
-    return { flags: V2_FLAG, components: [container], files: [bannerFile()] };
+    return { flags: V2_FLAG, components: [container], ...(includeBanner ? { files: [bannerFile()] } : {}) };
 }
 
 function renderHelpEmbed(prefix, wanted, aliases = null) {
