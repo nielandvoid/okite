@@ -73,6 +73,18 @@ function authInteractionRequests(c) {
         }
         const appId = c.application?.id ?? process.env.CLIENT_ID;
         const route = String(options.fullRoute || '');
+        if (route === Routes.gatewayBot()) {
+            const started = Date.now();
+            console.log('gateway discovery started');
+            try {
+                const result = await request(options);
+                console.log(`gateway discovery ok / ${Date.now() - started}ms`);
+                return result;
+            } catch (err) {
+                console.error(`gateway discovery failed / ${err.status ?? err.code ?? err.name} / ${Date.now() - started}ms`);
+                throw err;
+            }
+        }
         if (c.token && (route.startsWith('/interactions/') || (appId && route.startsWith(`/webhooks/${appId}/`)))) options = { ...options, auth: false, headers: { ...options.headers, Authorization: `Bot ${c.token}` } };
         return request(options);
     };
