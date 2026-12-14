@@ -34,9 +34,13 @@ const zlib = require('zlib');
 
 const http = require('http');
 const PORT = process.env.PORT || 3000;
-http.createServer((req, res) => { if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); } res.end('okite online'); }).listen(PORT, () => {
-    console.log(`http server listening on port ${PORT}`);
-});
+const { createInteractionServer, sendInteraction } = require('./interaction-prototype');
+const interactionPublicKey = process.env.DISCORD_INTERACTION_PUBLIC_KEY;
+const inlineCommands = new Set(['help', 'logchannels']);
+const healthCheck = (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return res.writeHead(405).end();
+    res.end('okite online');
+};
 
 const FULL_INTENTS = [
     GatewayIntentBits.Guilds,
@@ -57,6 +61,12 @@ const clientOptions = {
 function authInteractionRequests(c) {
     const request = c.rest.request.bind(c.rest);
     c.rest.request = (options) => {
+        const inline = inlineInteraction.getStore();
+        if (inline && inline.route === options.fullRoute) {
+            clearTimeout(inline.timer);
+            sendInteraction(inline.res, options.body);
+            return Promise.resolve();
+        }
         const appId = c.application?.id ?? process.env.CLIENT_ID;
         const route = String(options.fullRoute || '');
         if (c.token && (route.startsWith('/interactions/') || (appId && route.startsWith(`/webhooks/${appId}/`)))) options = { ...options, auth: false, headers: { ...options.headers, Authorization: `Bot ${c.token}` } };
@@ -94,6 +104,31 @@ const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY)
 const rules = require('./rules.json')
 const fs = require('fs');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const inlineInteraction = new AsyncLocalStorage();
+
+function receiveHttpInteraction(interaction, res) {
+    const { type, data, id, token, application_id: appId } = interaction ?? {};
+    const expectedAppId = client.application?.id ?? process.env.CLIENT_ID;
+    if (![2, 3, 4, 5].includes(type) || !data || !id || !token ||
+        (expectedAppId && appId !== expectedAppId)) return res.writeHead(400).end();
+
+    const command = type === 2 && data.type === 1 ? data.name : null;
+    const reply = (content) => sendInteraction(res, { type: 4, data: { content, flags: MessageFlags.Ephemeral } });
+    if (command === 'ping') {
+        return reply(`http: ok\ngateway: ${client.isReady() ? `${Math.round(client.ws.ping)} ms` : 'offline'}`);
+    }
+    if (!client.isReady()) {
+        if (type === 4) return sendInteraction(res, { type: 8, data: { choices: [] } });
+        return reply('gateway offline.');
+    }
+    if (inlineCommands.has(command)) {
+        const timer = setTimeout(() => reply('command timed out.'), 2200).unref();
+        return inlineInteraction.run({ route: Routes.interactionCallback(id, token), res, timer },
+            () => client.actions.InteractionCreate.handle(interaction));
+    }
+    res.writeHead(202).end();
+    client.actions.InteractionCreate.handle(interaction);
+}
 let config = require('./config.json');
 
 const nodePath = require('path');
@@ -9220,4 +9255,11 @@ async function login() {
         await client.login(process.env.DISCORD_TOKEN);
     }
 }
-login().catch(err => { console.error('login failed:', err.message); process.exit(1); });
+const server = interactionPublicKey
+    ? createInteractionServer(interactionPublicKey, { onInteraction: receiveHttpInteraction, onRequest: healthCheck })
+    : http.createServer(healthCheck);
+server.listen(PORT, () => console.log(`http server listening on port ${PORT}`));
+login().catch(err => {
+    console.error('login failed:', err.message);
+    if (!interactionPublicKey) process.exit(1);
+});
