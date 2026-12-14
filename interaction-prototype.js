@@ -2,13 +2,17 @@ const { createPublicKey, verify } = require('node:crypto');
 const { createServer } = require('node:http');
 
 function sendInteraction(res, response) {
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed) return false;
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(response));
+    return true;
 }
 
-function createInteractionServer(publicKeyHex, { onInteraction, onRequest } = {}) {
+function createInteractionServer(publicKeyHex, { path = process.env.DISCORD_INTERACTION_PATH, onInteraction, onRequest } = {}) {
     if (!/^[a-f\d]{64}$/i.test(publicKeyHex ?? '')) {
         throw new Error('set DISCORD_INTERACTION_PUBLIC_KEY to the test application public key');
+    }
+    if (!/^\/[a-z\d_-]+(?:\/[a-z\d_-]+)*$/i.test(path ?? '')) {
+        throw new Error('set DISCORD_INTERACTION_PATH to the incoming webhook path');
     }
     const publicKey = createPublicKey({
         key: Buffer.from(`302a300506032b6570032100${publicKeyHex}`, 'hex'),
@@ -17,7 +21,7 @@ function createInteractionServer(publicKeyHex, { onInteraction, onRequest } = {}
     });
 
     return createServer(async (req, res) => {
-        if (req.url !== '/interactions') {
+        if (req.url !== path) {
             if (onRequest) return onRequest(req, res);
             return res.writeHead(404).end();
         }
