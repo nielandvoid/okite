@@ -3575,17 +3575,22 @@ async function handleInteraction(interaction) {
         if (commandName === 'ping') {
             const started = Date.now();
             const viaHttp = inlineInteraction.getStore()?.route === Routes.interactionCallback(interaction.id, interaction.token);
-            await interaction.reply({ content: 'pinging…', ephemeral: true });
+            const singleReply = viaHttp || !!interaction.sourceMessage;
+            if (!singleReply) await interaction.reply({ content: 'pinging…', ephemeral: true });
             const apiMs = Date.now() - started;
+            const checkLimit = singleReply ? 1500 : 8000;
 
             const timed = async (fn) => {
                 const t = Date.now();
+                let timer;
                 try {
-                    await Promise.race([fn(), new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8_000))]);
+                    await Promise.race([fn(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), checkLimit); })]);
                     return `${Date.now() - t} ms`;
                 } catch (err) {
                     console.warn(`ping check failed after ${Date.now() - t}ms:`, err?.message || err);
-                    return err?.message === 'timeout' ? 'no answer in 8s' : 'error';
+                    return err?.message === 'timeout' ? `no answer in ${checkLimit / 1000}s` : 'error';
+                } finally {
+                    clearTimeout(timer);
                 }
             };
             const [supabaseMs, mongoMs] = await Promise.all([
@@ -3595,13 +3600,14 @@ async function handleInteraction(interaction) {
             const ws = client.ws?.ping;
             const lines = [
                 `**websocket:** ${typeof ws === 'number' && ws >= 0 ? `${Math.round(ws)} ms` : 'not measured yet'}`,
-                ...(!viaHttp ? [`**api:** ${apiMs} ms`] : []),
+                ...(!singleReply ? [`**api:** ${apiMs} ms`] : []),
                 ...(supabaseMs ? [`**supabase:** ${supabaseMs}`] : []),
                 ...(mongoMs ? [`**mongodb:** ${mongoMs}`] : []),
                 ...(!supabaseMs && !mongoMs ? ['**database:** not configured'] : []),
                 `**uptime:** ${formatDuration(process.uptime() * 1000)}`,
-                ...(viaHttp ? [`**http ack:** ${apiMs} ms`, 'http: ok'] : [])
+                ...(viaHttp ? [`**http ack:** ${Date.now() - started} ms`, 'http: ok'] : [])
             ];
+            if (singleReply) return interaction.reply({ content: lines.join('\n'), ephemeral: true });
             return interaction.editReply(lines.join('\n')).catch(err => console.error(`ping edit failed after ${Date.now() - started}ms:`, err?.message || err));
         }
 
@@ -4723,12 +4729,14 @@ async function collectRecentMessages(channel, beforeId, count, userIds = []) {
     let scanned = 0;
     const scanLimit = userIds.length ? 3000 : count;
     while (out.length < count && scanned < scanLimit) {
-        const batch = await channel.messages.fetch({ limit: 100, before });
+        const limit = Math.min(100, scanLimit - scanned);
+        const batch = await channel.messages.fetch({ limit, before });
         if (batch.size === 0) break;
         scanned += batch.size;
         for (const m of batch.values()) {
             if (out.length < count && (!userIds.length || userIds.includes(m.author.id))) out.push(m);
         }
+        if (batch.size < limit) break;
         before = batch.last().id;
     }
     return out;
@@ -5231,11 +5239,25 @@ async function getPrefix(guildId) {
     if (prefixCache.has(guildId)) return prefixCache.get(guildId);
     let prefix = defaultPrefix();
     if (process.env.MONGODB_URI) {
-        const guildConfig = await Guild.findOne({ guildId }).catch(() => null);
+        const guildConfig = await readPrefixConfig(() => Guild.findOne({ guildId }).lean().exec());
         if (guildConfig?.prefix) prefix = guildConfig.prefix;
     }
     prefixCache.set(guildId, prefix);
     return prefix;
+}
+
+async function readPrefixConfig(read) {
+    let timer;
+    try {
+        return await Promise.race([
+            read(),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('server settings timed out')), 2500);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function setPrefix(guildId, prefix) {
@@ -6165,10 +6187,13 @@ async function runPrefixMessage(message) {
     const hasAnyStaffPerm = isMod || perms.has(PermissionFlagsBits.ManageChannels) || perms.has(PermissionFlagsBits.BanMembers)
         || perms.has(PermissionFlagsBits.KickMembers) || perms.has(PermissionFlagsBits.ModerateMembers);
     if (!hasAnyStaffPerm) return;
+    if (name === 'ping') return handleInteraction(createPrefixInteraction(message, 'ping', null, {}));
 
-    const settings = await getAutoPurge(message.guildId);
+    const [settings, aliases] = await Promise.all([
+        readPrefixConfig(() => getAutoPurge(message.guildId)),
+        readPrefixConfig(() => getAliases(message.guildId))
+    ]);
     const corrections = [];
-    const aliases = await getAliases(message.guildId);
     let command = COMMAND_WORDS[name];
     const expand = (aliasName) => {
         const expanded = expandAlias(aliases.get(aliasName), argText);
@@ -6379,6 +6404,7 @@ async function runPrefixMessage(message) {
 const CATCHUP_ENABLED = process.env.CATCHUP !== 'off';
 const CATCHUP_MIN_GAP_MS = (Number(process.env.CATCHUP_MIN_GAP_SECONDS) || 30) * 1000;
 const CATCHUP_MAX_REQUESTS = Number(process.env.CATCHUP_MAX_REQUESTS) || 300;
+const CATCHUP_HISTORY_PAGE_DELAY_MS = 1500;
 const CATCHUP_MESSAGE_WINDOW_MS = 24 * 3600e3;
 
 function diffSnapshots(prev, cur) {
@@ -6475,12 +6501,14 @@ async function fetchChannelHistory(channel, oldestMs, budget, maxPages = 10) {
     let before;
     let reachedOldest = false;
     for (let page = 0; page < maxPages && budget.left > 0; page++) {
+        if (page) await new Promise(resolve => setTimeout(resolve, CATCHUP_HISTORY_PAGE_DELAY_MS));
         budget.left--;
         let batch;
         try { batch = await channel.messages.fetch({ limit: 100, before }); }
         catch { return { messages: [], reachedOldest: false, failed: true }; }
         if (!batch.size) { reachedOldest = true; break; }
         messages.push(...batch.values());
+        if (batch.size < 100) { reachedOldest = true; break; }
         const last = batch.last();
         before = last.id;
         if (last.createdTimestamp <= oldestMs - 1000) { reachedOldest = true; break; }
@@ -9035,11 +9063,14 @@ client.on(Events.MessageCreate, safe(async (message) => {
         return;
     }
     if (message.author?.bot) return;
-    if (await messageLogsOn(message.guildId)) {
-        indexMessage(message);
-        cacheMessage(message);
-    }
+    const indexing = messageLogsOn(message.guildId).then(enabled => {
+        if (enabled) {
+            indexMessage(message);
+            cacheMessage(message);
+        }
+    }).catch(err => console.error('message indexing failed:', err.message));
     if (!isStaff(message.member)) {
+        await indexing;
         const handled = await checkHoneypot(message).catch(err => { console.error('honeypot error:', err.message); return false; })
             || await checkCompromised(message).catch(err => { console.error('watchdog error:', err.message); return false; });
         if (handled) return;
