@@ -52,11 +52,40 @@ const FULL_INTENTS = [
     GatewayIntentBits.DirectMessages
 ];
 const LIMITED_INTENTS = FULL_INTENTS.filter(i => i !== GatewayIntentBits.GuildMembers && i !== GatewayIntentBits.MessageContent);
+let discoveryResetAt = 0;
+function rejectRateLimit(info) {
+    if (info.route === Routes.gatewayBot()) {
+        const wait = Math.max(info.retryAfter || 0, info.timeToReset || 0);
+        discoveryResetAt = Date.now() + wait;
+        console.warn(`gateway limited / ${Math.ceil(wait / 1000)}s`);
+        return false;
+    }
+    return /\/(webhooks|interactions)\//.test(info.route) && info.timeToReset > 10_000;
+}
+
+async function discoverGateway(request, options) {
+    let delay = 15000;
+    for (;;) {
+        try {
+            const result = await request(options);
+            discoveryResetAt = 0;
+            return result;
+        } catch (err) {
+            const code = err.cause?.code ?? err.code;
+            const transient = ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'].includes(code);
+            if (!transient && err.name !== 'AbortError' && !(err.status >= 500 && err.status < 600)) throw err;
+            console.warn(`gateway ${err.status ?? code ?? err.name} / retry in ${delay / 1000}s`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+            delay = Math.min(delay * 2, 300000);
+        }
+    }
+}
+
 const clientOptions = {
     presence: { status: 'idle' },
     failIfNotExists: false,
     partials: [Partials.Message, Partials.Channel],
-    rest: { rejectOnRateLimit: (info) => /\/(webhooks|interactions)\//.test(info.route) && info.timeToReset > 10_000 }
+    rest: { rejectOnRateLimit: rejectRateLimit }
 };
 function authInteractionRequests(c) {
     const request = c.rest.request.bind(c.rest);
@@ -77,7 +106,7 @@ function authInteractionRequests(c) {
             const started = Date.now();
             console.log('gateway discovery started');
             try {
-                const result = await request(options);
+                const result = await discoverGateway(request, options);
                 console.log(`gateway discovery ok / ${Date.now() - started}ms`);
                 return result;
             } catch (err) {
@@ -142,7 +171,10 @@ function receiveHttpInteraction(interaction, res) {
     const command = type === 2 && data.type === 1 ? data.name : null;
     const reply = (content) => sendInteraction(res, { type: 4, data: { content, flags: MessageFlags.Ephemeral } });
     if (!client.isReady()) {
-        if (command === 'ping') return reply('gateway: offline\nhttp: ok');
+        if (command === 'ping') {
+            const seconds = Math.ceil((discoveryResetAt - Date.now()) / 1000);
+            return reply(`gateway: ${seconds > 0 ? `rate limited / ${seconds}s` : 'offline'}\nhttp: ok`);
+        }
         if (type === 4) return sendInteraction(res, { type: 8, data: { choices: [] } });
         return reply('gateway offline.');
     }
