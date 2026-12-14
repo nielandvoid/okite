@@ -4564,6 +4564,18 @@ client.rest.on('invalidRequestWarning', (info) => console.warn(`invalid requests
 
 client.on(Events.InteractionCreate, (interaction) => {
     handleInteraction(interaction).catch(async (err) => {
+        if (err.name === 'RateLimitError') {
+            console.warn(`interaction rate limited: ${err.route} for ${err.retryAfter}ms (scope: ${err.scope})`);
+            if (interaction.isChatInputCommand() && interaction.commandName === 'ping' &&
+                !interaction.replied && !interaction.deferred &&
+                err.route === '/interactions/:id/:token/callback') {
+                await interaction.channel?.send({
+                    content: 'slash ratelimited',
+                    allowedMentions: { parse: [] }
+                }).catch(() => {});
+            }
+            return;
+        }
         console.error('interaction error:', err);
         if (interaction.isAutocomplete?.()) return;
         const content = `something went wrong running that (${clip(String(err.message || err), 150)}), so it may not have finished. check the log channel before running it again.`;
