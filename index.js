@@ -591,19 +591,7 @@ const fetchAttachment = (url, options = {}) => {
     return fetch(url, options);
 };
 
-async function keepPicture(url, name) {
-    try {
-        const res = await fetchAttachment(String(url), { signal: AbortSignal.timeout(8000) });
-        if (!res.ok) throw new Error(`status ${res.status}`);
-        const buffer = Buffer.from(await res.arrayBuffer());
-        if (buffer.length > 8 * 1024 * 1024) return null;
-        const ext = (new URL(String(url)).pathname.match(/\.(png|jpe?g|gif|webp)$/i)?.[1] || 'png').toLowerCase();
-        return { name: `${name}.${ext}`, buffer, image: true, alt: name };
-    } catch (err) {
-        console.error('picture keep error:', err.message);
-        return null;
-    }
-}
+const { picture: keepPicture, warm: warmAvatars } = require('./avatar-cache').createAvatarCache(fetchAttachment);
 
 const CDN_FILE_LINK = /https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/attachments\/\d+\/\d+\/[^\s<>()[\]]+/gi;
 async function keepLinkedFiles(text, budget) {
@@ -6824,6 +6812,7 @@ client.on(Events.GuildCreate, safe(async (guild) => {
 }));
 
 client.on(Events.GuildMemberAdd, safe(async (member) => {
+    warmAvatars(member.user, member);
     reapplyMutes(member).catch(err => console.error('mute reapply error:', err.message));
     checkJoinGate(member).catch(err => console.error('join gate error:', err.message));
     const ageDays = Math.floor((Date.now() - member.user.createdTimestamp) / 86400000);
@@ -9088,6 +9077,7 @@ client.on(Events.MessageCreate, safe(async (message) => {
         return;
     }
     if (message.author?.bot) return;
+    warmAvatars(message.author, message.member);
     const indexing = messageLogsOn(message.guildId).then(enabled => {
         if (enabled) {
             indexMessage(message);
