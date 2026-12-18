@@ -1,4 +1,4 @@
-# Okite 掟
+# Okité 掟
 ![visual](okite_banner.gif)
 
 node + discord.js
