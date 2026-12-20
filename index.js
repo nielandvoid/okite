@@ -44,6 +44,7 @@ const healthCheck = (req, res) => {
 
 const FULL_INTENTS = [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildExpressions,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
@@ -81,6 +82,7 @@ async function discoverGateway(request, options) {
     }
 }
 
+const checkOutbound = require('./outbound-guard').createOutboundGuard(process.env);
 const clientOptions = {
     presence: { status: 'idle' },
     failIfNotExists: false,
@@ -90,6 +92,7 @@ const clientOptions = {
 function authInteractionRequests(c) {
     const request = c.rest.request.bind(c.rest);
     c.rest.request = async (options) => {
+        checkOutbound(options);
         const inline = pendingHttpInteractions.get(options.fullRoute) ?? inlineInteraction.getStore();
         if (inline && inline.route === options.fullRoute) {
             const plan = httpInteractionResponse(options.body, options.files);
@@ -139,12 +142,8 @@ if (process.env.MONGODB_URI) {
     mongoose.connection.on('reconnected', () => console.log('mongodb reconnected'));
 }
 
-const { createClient } = require('@supabase/supabase-js');
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY)
-    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, {
-        global: { fetch: (url, init = {}) => fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) }) }
-    })
-    : null;
+const { openDatabase } = require('./database');
+const database = openDatabase();
 
 const rules = require('./rules.json')
 const fs = require('fs');
@@ -235,6 +234,16 @@ try {
 
 const suppressedDeletes = new Set();
 
+async function deleteWithPurgeLog(ids, remove) {
+    for (const id of ids) suppressedDeletes.add(id);
+    try {
+        return await remove();
+    } catch (err) {
+        for (const id of ids) suppressedDeletes.delete(id);
+        throw err;
+    }
+}
+
 const COLORS = { brand: 0xf1ede4, info: 0x6fa8ff, action: 0xffe27a, danger: 0xff8b9a, good: 0x7ee8a8, muted: 0xc49bff, deepred: 0xe5484d, periwinkle: 0x8ea2ff, lime: 0xb6e87a, coffee: 0x6f4e37 };
 
 const LOG_KINDS = {
@@ -259,13 +268,19 @@ async function getCachedGuildConfig(guildId) {
     return doc;
 }
 
+function logDestination(kind, guildConfig) {
+    const types = kind === 'purge' ? ['purge', 'messages', 'general'] : [kind, 'general'];
+    for (const type of types) {
+        const key = LOG_KINDS[type];
+        const id = guildConfig?.[key] || config[key] || (type === 'general' && process.env.LOG_CHANNEL_ID);
+        if (id) return { id, type };
+    }
+    return { id: null, type: 'general' };
+}
+
 async function getLogChannel(guild, kind = 'general') {
-    const key = LOG_KINDS[kind] || LOG_KINDS.general;
     const guildConfig = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : null;
-
-    const resolve = (k) => (guildConfig && guildConfig[k]) || config[k] || (k === 'logChannelId' ? process.env.LOG_CHANNEL_ID : null);
-    const id = resolve(key) || resolve('logChannelId');
-
+    const { id } = logDestination(kind, guildConfig);
     const writable = (c) => c && c.isTextBased?.() && typeof c.send === 'function';
     let logChannel = id ? guild.channels.cache.get(id) : null;
     if (!writable(logChannel)) {
@@ -644,23 +659,23 @@ const withoutMissingColumns = (row) => {
 
 async function caseFloor(guildId) {
     try {
-        const { data } = await supabase.from('bot_state').select('value').eq('key', `case_floor:${guildId}`).maybeSingle();
+        const { data } = await database.from('bot_state').select('value').eq('key', `case_floor:${guildId}`).maybeSingle();
         return Number(data?.value?.last) || 0;
     } catch { return 0; }
 }
 
 async function raiseCaseFloor(guildId, number) {
     if (number <= await caseFloor(guildId)) return;
-    const { error } = await supabase.from('bot_state').upsert({ key: `case_floor:${guildId}`, value: { last: number }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    const { error } = await database.from('bot_state').upsert({ key: `case_floor:${guildId}`, value: { last: number }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
     if (error) console.error('case floor error:', error.message);
 }
 
 async function createInfraction(row) {
-    if (!supabase) return null;
+    if (!database) return null;
     for (let attempt = 0; attempt < 5; attempt++) {
         let last = attempt === 0 ? caseCounters.get(row.guild_id) : undefined;
         if (last === undefined) {
-            const { data, error } = await supabase
+            const { data, error } = await database
                 .from('infractions')
                 .select('case_number')
                 .eq('guild_id', row.guild_id)
@@ -674,7 +689,7 @@ async function createInfraction(row) {
         }
         const next = last + 1;
         caseCounters.set(row.guild_id, next);
-        const { data, error } = await supabase
+        const { data, error } = await database
             .from('infractions')
             .insert({ ...withoutMissingColumns(row), case_number: next })
             .select()
@@ -683,7 +698,7 @@ async function createInfraction(row) {
         caseCounters.delete(row.guild_id);
         const missing = isMissingColumn(error) ? missingColumnName(error) : null;
         if (missing && OPTIONAL_COLUMNS.includes(missing) && !missingColumns.has(missing) && missing in row) {
-            console.error(`infractions.${missing} column is missing; run db/infractions_reason.sql and db/infractions_duration.sql. working without it for now.`);
+            console.error(`infractions.${missing} column is missing; working without it for now.`);
             missingColumns.add(missing);
             continue;
         }
@@ -696,7 +711,7 @@ async function createInfraction(row) {
 }
 
 async function getInfraction(guildId, caseNumber) {
-    const { data, error } = await supabase
+    const { data, error } = await database
         .from('infractions')
         .select('*')
         .eq('guild_id', guildId)
@@ -740,26 +755,50 @@ const durationColumns = (d) => (d && !d.permanent ? { duration: d.label, expires
 const BAD_DURATION = 'invalid duration. e.g. `30m`, `12h`, `7d`, `perm`';
 
 function matchRule(all, input) {
-    const typed = String(input).toLowerCase();
+    const typed = String(input).trim().toLowerCase();
     const wanted = typed.replace(/^rule/, '').replace(/[\s.]+/g, '_').replace(/^(\d)/, 'r$1');
-    const exact = all.find(r => r.id.toLowerCase() === typed) || all.find(r => r.id.toLowerCase() === wanted);
-    if (exact) return { rule: exact };
-    const inSection = all.filter(r => r.id.toLowerCase().startsWith(`${wanted}_`));
-    if (inSection.length === 1) return { rule: inSection[0] };
-    return inSection.length ? { section: inSection } : {};
+    const head = all.find(r => r.id.toLowerCase() === typed) || all.find(r => r.id.toLowerCase() === wanted);
+    const id = head?.id.toLowerCase() ?? wanted;
+    if (/^r\d+$/.test(id)) {
+        const children = all.filter(r => r.id.toLowerCase().startsWith(`${id}_`))
+            .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+        if (children.length) {
+            const group = children.find(r => r.group)?.group;
+            const title = head?.label || `Rule ${id.slice(1)}${group ? `: ${group}` : ''}`;
+            const text = [`**${title} (${head?.id ?? id})**`, head && (ruleBody(head.text) || head.desc), ...children.map(r => {
+                const body = ruleBody(r.text) || r.desc;
+                return [`**${r.label} (${r.id})**`, body].filter(Boolean).join('\n');
+            })].filter(Boolean).join('\n\n');
+            return { rule: { id: head?.id ?? id, label: title, text }, block: head ? [head, ...children] : children };
+        }
+    }
+    return head ? { rule: head } : {};
+}
+
+function ruleCitationChoices(rules) {
+    const choices = new Map();
+    for (const rule of rules) {
+        const parentId = rule.id.toLowerCase().match(/^(r\d+)(?:_|$)/)?.[1];
+        if (parentId && !choices.has(parentId)) {
+            const parent = matchRule(rules, parentId).rule;
+            if (parent) choices.set(parentId, parent);
+        }
+        if (!choices.has(rule.id.toLowerCase())) choices.set(rule.id.toLowerCase(), rule);
+    }
+    return [...choices.values()];
 }
 
 async function resolveRuleFields(guildId, ruleInput, reasonText) {
-    const reason = reasonText || 'not specified';
+    const reason = reasonText?.trim() || 'not specified';
+    if (ruleInput?.toLowerCase() === 'custom' && !reasonText?.trim()) return { error: 'give a reason when citing a custom rule.' };
     if (!ruleInput && (await getAutoPurge(guildId)).requireRule) {
         return { error: 'rule required. specify a rule ID or `custom` + reason.' };
     }
     if (!ruleInput || ruleInput.toLowerCase() === 'custom') return { ruleId: null, snapshot: reason, reasonColumn: null, reason };
     const all = await getServerRules(guildId);
-    const { rule, section } = matchRule(all, ruleInput);
-    if (section) return { error: `\`${ruleInput}\` is a section, not one rule. pick one: ${section.map(r => `\`${r.id}\``).join(', ')}` };
+    const { rule } = matchRule(all, ruleInput);
     if (!rule) return { error: `rule \`${ruleInput}\` not found. use \`custom\` or one of: ${all.map(r => `\`${r.id}\``).join(', ')}` };
-    return { ruleId: rule.id, snapshot: rule.text, reasonColumn: reason, reason };
+    return { ruleId: rule.id, snapshot: rule.text || rule.desc || rule.label, reasonColumn: reason, reason };
 }
 
 const INFRACTIONS_PER_PAGE = 8;
@@ -889,7 +928,7 @@ function renderRecentCases(guild, rows, labels, page = 0, names = {}) {
 }
 
 async function recentCases(guild, page = 0) {
-    const { data, error } = await supabase.from('infractions').select('*').eq('guild_id', guild.id).order('case_number', { ascending: false }).limit(RECENT_CASES);
+    const { data, error } = await database.from('infractions').select('*').eq('guild_id', guild.id).order('case_number', { ascending: false }).limit(RECENT_CASES);
     if (error) throw error;
     const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
     const rows = data || [];
@@ -1027,9 +1066,9 @@ async function editInfractionReason(interaction, id, reason) {
     if (blocked) return interaction.editReply(blocked);
 
     const ruleAligned = row.rule_id && row.rule_id !== 'custom';
-    let { error } = await supabase.from('infractions').update(ruleAligned ? { reason } : { rule_text_snapshot: reason }).eq('id', row.id);
+    let { error } = await database.from('infractions').update(ruleAligned ? { reason } : { rule_text_snapshot: reason }).eq('id', row.id);
     if (ruleAligned && isMissingColumn(error)) {
-        ({ error } = await supabase.from('infractions').update({ rule_text_snapshot: reason }).eq('id', row.id));
+        ({ error } = await database.from('infractions').update({ rule_text_snapshot: reason }).eq('id', row.id));
     }
     if (error) {
         console.error('infraction edit error:', error);
@@ -1103,7 +1142,7 @@ async function deleteInfraction(interaction, id) {
     if (!logged) return interaction.editReply({ content: 'logging failed. nothing deleted.', components: [] });
 
     await raiseCaseFloor(guildId, id);
-    const { error } = await supabase.from('infractions').delete().eq('guild_id', guildId).eq('case_number', id);
+    const { error } = await database.from('infractions').delete().eq('guild_id', guildId).eq('case_number', id);
     if (error) {
         console.error('infraction delete error:', error);
         return interaction.editReply({ content: 'failed to delete infraction.', components: [] });
@@ -1125,7 +1164,7 @@ async function setInfractionVoid(interaction, id, voiding, reason) {
     const update = voiding
         ? { status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: reason }
         : { status: 'active', voided_by: null, voided_at: null, void_reason: null };
-    const { error } = await supabase.from('infractions').update(update).eq('id', row.id);
+    const { error } = await database.from('infractions').update(update).eq('id', row.id);
     if (error) {
         console.error('infraction update error:', error);
         return interaction.editReply(`failed to ${voiding ? 'void' : 'restore'} the infraction.`);
@@ -1163,8 +1202,8 @@ const MOD_ACTIONS = {
 };
 
 async function endPunishments(guildId, userId, actionType) {
-    if (!supabase) return 0;
-    const { data, error } = await supabase
+    if (!database) return 0;
+    const { data, error } = await database
         .from('infractions')
         .update({ ended_at: new Date().toISOString() })
         .eq('guild_id', guildId)
@@ -1183,8 +1222,8 @@ const SOFTBAN_WINDOW_MS = 60 * 1000;
 const recentBans = new Map();
 
 async function convertQuickBanToSoftban(guildId, userId) {
-    if (!supabase) return null;
-    const { data, error } = await supabase
+    if (!database) return null;
+    const { data, error } = await database
         .from('infractions')
         .select('id, case_number, created_at')
         .eq('guild_id', guildId)
@@ -1199,8 +1238,8 @@ async function convertQuickBanToSoftban(guildId, userId) {
     }
     const row = (data || []).find(r => Date.now() - new Date(r.created_at).getTime() <= SOFTBAN_WINDOW_MS);
     if (!row) return null;
-    let update = await supabase.from('infractions').update({ action_type: 'softban', ended_at: new Date().toISOString() }).eq('id', row.id);
-    if (update.error && isMissingColumn(update.error)) update = await supabase.from('infractions').update({ action_type: 'softban' }).eq('id', row.id);
+    let update = await database.from('infractions').update({ action_type: 'softban', ended_at: new Date().toISOString() }).eq('id', row.id);
+    if (update.error && isMissingColumn(update.error)) update = await database.from('infractions').update({ action_type: 'softban' }).eq('id', row.id);
     if (update.error) { console.error('softban update error:', update.error); return null; }
     return row;
 }
@@ -1236,7 +1275,7 @@ const describeUserDms = (settings) => settings.enabled
 
 const DM_STYLE = {
     ban: { color: COLORS.deepred, title: (g) => `Banned from ${g}`, category: 'ban' },
-    softban: { color: COLORS.danger, title: (g) => `You were softbanned from ${g}`, note: 'Your recent messages were removed. You can rejoin the server.', category: 'ban' },
+    softban: { color: COLORS.danger, title: (g) => `Softbanned from ${g}`, note: 'recent messages deleted. may rejoin.', category: 'ban' },
     kick: { color: COLORS.danger, title: (g) => `Kicked from ${g}`, note: 'may rejoin with a new invite.', category: 'kick' },
     mute: { color: COLORS.periwinkle, title: (g) => `Timed-out in ${g}`, category: 'mute' },
     unmute: { color: COLORS.lime, title: (g) => `Unmuted in ${g}`, category: 'unmute' },
@@ -1244,7 +1283,7 @@ const DM_STYLE = {
     warn: { color: COLORS.muted, title: (g) => `Warned in ${g}`, category: 'warn' },
     cite: { color: COLORS.muted, title: (g) => `Message cited in ${g}`, category: 'cite' },
     void: { color: COLORS.info, title: (g) => `Infraction voided in ${g}`, note: 'kept on record; inactive.', category: 'void' },
-    delete: { color: COLORS.info, title: (g) => `An infraction against you was removed in ${g}`, note: 'It was deleted from the record.', category: 'void' }
+    delete: { color: COLORS.info, title: (g) => `Infraction deleted in ${g}`, note: 'removed from record.', category: 'void' }
 };
 
 const quoteBlock = (text) => String(text).split('\n').map(l => `> ${l}`).join('\n');
@@ -1278,10 +1317,20 @@ async function dmUser({ guild, user, action, reason, rule, duration, infraction,
             { name: 'Mod Note:', value: modNote ? quoteBlock(clip(String(modNote), 500)) : '', section: true, plain: true }
         ]
     });
+    const ruleFiles = rule && rule.length > 500
+        ? [new AttachmentBuilder(Buffer.from(plainRuleText(rule)), { name: 'rule.txt' })]
+        : [];
     const appealKind = APPEAL_KIND_OF[action];
-    const appealRow = appealKind && (await getExtras(guild.id)).appeals.enabled ? [appealButton(guild.id, appealKind, infraction?.case_number)] : [];
+    const buttons = [];
+    if (appealKind && (await getExtras(guild.id)).appeals.enabled) {
+        buttons.push(new ButtonBuilder().setCustomId(`appeal:${guild.id}:${appealKind}:${infraction?.case_number || 0}`).setLabel('Appeal').setStyle(ButtonStyle.Secondary));
+    }
+    if ((action === 'kick' || action === 'softban') && guild.vanityURLCode) {
+        buttons.push(new ButtonBuilder().setCustomId(`dminvite:${guild.id}`).setLabel('Invite').setStyle(ButtonStyle.Primary));
+    }
+    const dmRows = buttons.length ? [new ActionRowBuilder().addComponents(buttons)] : [];
     try {
-        await user.send({ flags: V2_FLAG, components: [container, ...appealRow], allowedMentions: { parse: [] } });
+        await user.send({ flags: V2_FLAG, components: [container, ...dmRows], files: ruleFiles, allowedMentions: { parse: [] } });
         return 'sent';
     } catch (err) {
         if (err.code === 50007) return 'failed';
@@ -1299,7 +1348,7 @@ async function dmUser({ guild, user, action, reason, rule, duration, infraction,
     if (modNote) fields.push({ name: 'Mod note', value: clip(String(modNote), 500) });
     if (fields.length) embed.addFields(fields);
     try {
-        await user.send({ embeds: [embed], components: appealRow, allowedMentions: { parse: [] } });
+        await user.send({ embeds: [embed], components: dmRows, files: ruleFiles, allowedMentions: { parse: [] } });
         return 'sent';
     } catch {
         return 'failed';
@@ -1322,7 +1371,7 @@ async function runModAction(interaction, kind) {
         const unbanKey = `${guildId}:${target.id}`;
         botUnbans.add(unbanKey);
         try { await guild.members.unban(target, `${interaction.user.tag ?? interaction.user.username}: ${reason}`.slice(0, 500)); }
-        catch (err) { botUnbans.delete(unbanKey); return interaction.editReply(`unban failed: ${err.message}`); }
+        catch (err) { botUnbans.delete(unbanKey); return interaction.editReply(`unban failed.`); }
         setTimeout(() => botUnbans.delete(unbanKey), 30000).unref();
         await endPunishments(guildId, target.id, 'ban');
         logInBackground(guild, {
@@ -1407,7 +1456,7 @@ async function runModAction(interaction, kind) {
         const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild, user: target, action: 'kick', reason, rule: ruleText, moderator: interaction.user, silent });
         botKicks.add(key);
         try { await guild.members.kick(target, auditReason(reason)); }
-        catch (err) { botKicks.delete(key); return interaction.editReply(`kick failed: ${err.message}`); }
+        catch (err) { botKicks.delete(key); return interaction.editReply(`kick failed.`); }
         setTimeout(() => botKicks.delete(key), 30000).unref();
         const infraction = await record('kick');
         logInBackground(guild, { title: `member kicked${infraction ? `: infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: logFields(infraction, 'moderator').filter(f => f.name !== 'duration') });
@@ -1416,14 +1465,14 @@ async function runModAction(interaction, kind) {
 
     if (kind === 'mute') {
         try { await member.timeout(timed ? Math.min(duration.ms, MAX_TIMEOUT_MS) : MAX_TIMEOUT_MS, auditReason(reason)); }
-        catch (err) { return interaction.editReply(`mute failed: ${err.message}`); }
+        catch (err) { return interaction.editReply(`mute failed.`); }
         const infraction = await record('mute');
         const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild, user: target, action: 'mute', reason, rule: ruleText, duration, infraction, moderator: interaction.user, silent });
         logInBackground(guild, { title: `member muted${infraction ? `: infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: logFields(infraction, 'moderator') });
         const longMute = !timed || duration.ms > MAX_TIMEOUT_MS;
         return interaction.editReply(
             `muted **${target.username}** for ${duration.label}${tag(infraction)}.${dmNote(dm)}` +
-            (longMute && timedColumnsMissing() ? ' the database is missing the duration columns (run db/infractions_duration.sql), so this mute will not be renewed past 28 days.' : '')
+            (longMute && timedColumnsMissing() ? ' the database is missing the duration columns, so this mute will not be renewed past 28 days.' : '')
         );
     }
 
@@ -1431,19 +1480,19 @@ async function runModAction(interaction, kind) {
     botBans.add(key);
     botUnbans.add(key);
     try { await guild.members.ban(target, { deleteMessageSeconds: 0, reason: auditReason(`softban: ${reason}`) }); }
-    catch (err) { botBans.delete(key); botUnbans.delete(key); return interaction.editReply(`softban failed: ${err.message}`); }
-    await guild.members.unban(target, auditReason('softban: lifting straight away')).catch(err => console.error('softban unban error:', err.message));
+    catch (err) { botBans.delete(key); botUnbans.delete(key); return interaction.editReply(`softban failed.`); }
+    await guild.members.unban(target, auditReason('softban lift')).catch(err => console.error('softban unban error:', err.message));
     setTimeout(() => { botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
     const infraction = await record('softban');
     logInBackground(guild, { title: `member softbanned${infraction ? `: infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: logFields(infraction, 'moderator').filter(f => f.name !== 'duration') });
     const logsOn = await snapshotsOn(guild.id);
     const logReady = logsOn && Boolean(await getLogChannel(guild, 'citation'));
-    const askNoLog = infraction && supabase && logsOn && !logReady;
+    const askNoLog = infraction && database && logsOn && !logReady;
     await interaction.editReply({
-        content: `softbanned **${target.username}**${tag(infraction)}.${dmNote(dm)} they can rejoin${!supabase ? '.' : !logsOn ? `. ${NO_LOGS_NOTE}` : logReady ? '; building the transcript of their messages now.' : `. ${NO_LOG_CHOICE}`}`,
+        content: `softbanned **${target.username}**${tag(infraction)}.${dmNote(dm)} they can rejoin${!database ? '.' : !logsOn ? `. ${NO_LOGS_NOTE}` : logReady ? '; building the transcript of their messages now.' : `. ${NO_LOG_CHOICE}`}`,
         components: askNoLog ? [noLogButtons(target.id, infraction.case_number)] : []
     });
-    if (infraction && supabase && logReady) {
+    if (infraction && database && logReady) {
         runBanSnapshot({
             guild, target, infraction, moderatorId: interaction.user.id, deleteAfter: true, channelId: interaction.channelId,
             notify: (text, files) => interaction.followUp({ content: text, ephemeral: true, ...(files ? { files } : {}) }).catch(() => null)
@@ -1455,12 +1504,12 @@ const REMOVED_GUILD_GRACE_MS = 90 * 24 * 3600e3;
 const GUILD_TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans', 'guild_snapshots'];
 
 async function markGuildRemoved(guildId) {
-    const { error } = await supabase.from('bot_state').upsert({ key: `guild_left:${guildId}`, value: { at: new Date().toISOString() }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    const { error } = await database.from('bot_state').upsert({ key: `guild_left:${guildId}`, value: { at: new Date().toISOString() }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
     if (error) console.error('guild removal mark error:', error.message);
 }
 
 async function clearGuildRemoved(guildId) {
-    await supabase.from('bot_state').delete().eq('key', `guild_left:${guildId}`);
+    await database.from('bot_state').delete().eq('key', `guild_left:${guildId}`);
 }
 
 async function deleteGuildData(guildId) {
@@ -1468,10 +1517,10 @@ async function deleteGuildData(guildId) {
         for (let i = buffer.length - 1; i >= 0; i--) if (buffer[i].guild_id === guildId) buffer.splice(i, 1);
     }
     for (const table of GUILD_TABLES) {
-        const { error } = await supabase.from(table).delete().eq('guild_id', guildId);
+        const { error } = await database.from(table).delete().eq('guild_id', guildId);
         if (error) throw new Error(`${table}: ${error.message}`);
     }
-    await supabase.from('bot_state').delete().eq('key', `case_floor:${guildId}`);
+    await database.from('bot_state').delete().eq('key', `case_floor:${guildId}`);
     if (process.env.MONGODB_URI) {
         await Guild.deleteOne({ guildId });
         await Promise.all([Appeal.deleteMany({ guildId }), Ticket.deleteMany({ guildId }), Note.deleteMany({ guildId }), TempRole.deleteMany({ guildId }), Departure.deleteMany({ guildId })]);
@@ -1480,9 +1529,9 @@ async function deleteGuildData(guildId) {
 }
 
 async function sweepRemovedGuilds() {
-    if (!supabase || !client.isReady() || client.guilds.cache.size === 0) return;
-    const { data: known } = await supabase.from('guild_snapshots').select('guild_id');
-    const { data: marks } = await supabase.from('bot_state').select('key, value').like('key', 'guild_left:%');
+    if (!database || !client.isReady() || client.guilds.cache.size === 0) return;
+    const { data: known } = await database.from('guild_snapshots').select('guild_id');
+    const { data: marks } = await database.from('bot_state').select('key, value').like('key', 'guild_left:%');
     const left = new Map((marks || []).map(m => [m.key.slice('guild_left:'.length), m.value?.at]));
     for (const { guild_id } of known || []) {
         if (client.guilds.cache.has(guild_id) || left.has(guild_id)) continue;
@@ -1504,10 +1553,10 @@ async function sweepRemovedGuilds() {
 
 const muteRenewedAt = new Map();
 async function sweepTimedPunishments() {
-    if (!supabase || timedColumnsMissing()) return;
+    if (!database || timedColumnsMissing()) return;
     const now = new Date();
 
-    const { data: expired, error } = await supabase
+    const { data: expired, error } = await database
         .from('infractions')
         .select('*')
         .in('action_type', ['ban', 'mute'])
@@ -1548,7 +1597,7 @@ async function sweepTimedPunishments() {
         }
     }
 
-    const { data: active } = await supabase.from('infractions').select('*').eq('action_type', 'mute').is('ended_at', null).limit(200);
+    const { data: active } = await database.from('infractions').select('*').eq('action_type', 'mute').is('ended_at', null).limit(200);
     for (const row of active || []) {
         if (Date.now() - (muteRenewedAt.get(row.id) ?? 0) < 3 * 3600e3) continue;
         muteRenewedAt.set(row.id, Date.now());
@@ -1569,8 +1618,8 @@ function muteNeedsRenewal(expiresAt, timeoutUntil, now) {
 }
 
 async function reapplyMutes(member) {
-    if (!supabase || timedColumnsMissing()) return;
-    const { data } = await supabase.from('infractions').select('*').eq('guild_id', member.guild.id).eq('target_user_id', member.id).eq('action_type', 'mute').is('ended_at', null).limit(5);
+    if (!database || timedColumnsMissing()) return;
+    const { data } = await database.from('infractions').select('*').eq('guild_id', member.guild.id).eq('target_user_id', member.id).eq('action_type', 'mute').is('ended_at', null).limit(5);
     for (const row of data || []) {
         const left = row.expires_at ? new Date(row.expires_at).getTime() - Date.now() : Infinity;
         if (left > 0) { await member.timeout(Math.min(left, MAX_TIMEOUT_MS), 'mute still active').catch(() => null); break; }
@@ -1676,8 +1725,8 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
     const column = sub === 'user' ? 'target_user_id' : 'moderator_id';
     const otherColumn = sub === 'user' ? 'moderator_id' : 'target_user_id';
     const [{ data, error }, { count: otherCount }] = await Promise.all([
-        supabase.from('infractions').select('*').eq('guild_id', guild.id).eq(column, target.id).order('case_number', { ascending: false }).limit(500),
-        supabase.from('infractions').select('id', { count: 'exact', head: true }).eq('guild_id', guild.id).eq(otherColumn, target.id)
+        database.from('infractions').select('*').eq('guild_id', guild.id).eq(column, target.id).order('case_number', { ascending: false }).limit(500),
+        database.from('infractions').select('id', { count: 'exact', head: true }).eq('guild_id', guild.id).eq(otherColumn, target.id)
     ]);
     if (error) {
         console.error('infraction list error:', error);
@@ -1760,7 +1809,6 @@ const MAX_UPLOAD_BYTES = 24 * 1024 * 1024;
 const RELAY_FILE_SLOTS = ['file', 'file2', 'file3', 'file4', 'file5', 'file6', 'file7', 'file8', 'file9', 'file10'];
 const botBans = new Set();
 const indexBuffer = [];
-let indexFlushing = false;
 
 const formatSize = (bytes) => {
     const n = Number(bytes) || 0;
@@ -1838,7 +1886,7 @@ const messageText = (m) => {
 const messageFiles = (m) => forwardOf(m)?.attachments ?? m?.attachments;
 
 function indexMessage(message) {
-    if (!supabase) return;
+    if (!database) return;
     indexBuffer.push({
         guild_id: message.guildId,
         message_id: message.id,
@@ -1850,23 +1898,15 @@ function indexMessage(message) {
 }
 
 async function flushIndex() {
-    if (!supabase || indexFlushing || indexBuffer.length === 0) return;
-    indexFlushing = true;
-    const batch = indexBuffer.splice(0, 500);
-    try {
-        const { error } = await supabase.from('message_index').upsert(batch, { onConflict: 'guild_id,message_id', ignoreDuplicates: true });
-        if (error) throw error;
-    } catch (err) {
-        console.error('message index flush error:', err.message || err);
-        if (indexBuffer.length < 5000) indexBuffer.unshift(...batch);
-    } finally {
-        indexFlushing = false;
-    }
+    if (!indexBuffer.length) return;
+    const batch = indexBuffer.slice(0, 500);
+    const { error } = database.from('message_index').upsert(batch, { ignoreDuplicates: true }).execute();
+    if (error) console.error('message index flush error:', error.message);
+    else indexBuffer.splice(0, batch.length);
 }
 
-const CACHE_TTL_MS = 72 * 3600e3;
+const { CACHE_DAYS, pruneCache, logHistory } = require('./message-history');
 const cacheBuffer = [];
-let cacheFlushing = false;
 
 function cacheRow(m) {
     return {
@@ -1885,42 +1925,36 @@ function cacheRow(m) {
 }
 
 function cacheMessage(message) {
-    if (!supabase || !message.guild || message.partial || !message.author || message.author.bot) return;
+    if (!message.guild || message.partial || !message.author || message.author.bot) return;
+    if (message.createdTimestamp < Date.now() - CACHE_DAYS * 86400000) return;
     cacheBuffer.push(cacheRow(message));
+    flushCache();
 }
 
-async function flushCache() {
-    if (!supabase || cacheFlushing || cacheBuffer.length === 0) return;
-    cacheFlushing = true;
-    const batch = cacheBuffer.splice(0, 500);
-    try {
-        const unique = [...new Map(batch.map(r => [`${r.guild_id}:${r.message_id}`, r])).values()];
-        const { error } = await supabase.from('message_cache').upsert(unique, { onConflict: 'guild_id,message_id' });
-        if (error) throw error;
-    } catch (err) {
-        console.error('message cache flush error:', err.message || err);
-        if (cacheBuffer.length < 5000) cacheBuffer.unshift(...batch);
-    } finally {
-        cacheFlushing = false;
-    }
+function flushCache() {
+    if (!cacheBuffer.length) return;
+    const batch = cacheBuffer.slice(0, 500);
+    const { error } = database.from('message_cache').upsert(batch).execute();
+    if (error) console.error('message cache flush error:', error.message);
+    else cacheBuffer.splice(0, batch.length);
 }
 
-async function lookupCachedMessage(guildId, messageId) {
-    const buffered = [...cacheBuffer].reverse().find(r => r.guild_id === guildId && r.message_id === messageId);
-    if (buffered) return buffered;
-    if (!supabase) return null;
-    const { data, error } = await supabase.from('message_cache').select('*').eq('guild_id', guildId).eq('message_id', messageId).maybeSingle();
-    if (error) { console.error('message cache lookup error:', error.message); return null; }
-    return data;
+function lookupLogHistory(guildId, ids) {
+    return logHistory(database, guildId, ids, cacheBuffer, indexBuffer);
+}
+
+function logAuthor(stored) {
+    if (!stored) return null;
+    return client.users.cache.get(stored.author_id) ?? { id: stored.author_id, username: stored.author_name ?? 'name unavailable' };
 }
 
 async function lookupCachedMessages(guildId, ids) {
     const found = new Map(cacheBuffer.filter(r => r.guild_id === guildId && ids.includes(r.message_id)).map(r => [r.message_id, r]));
     const missing = ids.filter(id => !found.has(id));
-    if (supabase && missing.length) {
+    if (database && missing.length) {
         const chunks = [];
         for (let i = 0; i < missing.length; i += 100) chunks.push(missing.slice(i, i + 100));
-        const results = await Promise.all(chunks.map(chunk => supabase.from('message_cache').select('*').eq('guild_id', guildId).in('message_id', chunk)));
+        const results = await Promise.all(chunks.map(chunk => database.from('message_cache').select('*').eq('guild_id', guildId).in('message_id', chunk)));
         results.forEach(({ data }) => (data || []).forEach(r => found.set(r.message_id, r)));
     }
     return found;
@@ -1942,31 +1976,29 @@ function cachedAsMessage(row, guild) {
     };
 }
 
-function forgetCachedMessages(guildId, ids) {
+async function forgetCachedMessages(guildId, ids) {
     if (!ids.length) return;
     const set = new Set(ids);
     for (let i = cacheBuffer.length - 1; i >= 0; i--) {
         if (cacheBuffer[i].guild_id === guildId && set.has(cacheBuffer[i].message_id)) cacheBuffer.splice(i, 1);
     }
-    if (supabase) {
-        supabase.from('message_cache').delete().eq('guild_id', guildId).in('message_id', ids).then(({ error }) => { if (error) console.error('message cache forget error:', error.message); }, () => null);
-    }
+    const { error } = database.from('message_cache').delete().eq('guild_id', guildId).in('message_id', ids).execute();
+    if (error) console.error('message cache forget error:', error.message);
 }
 
-function forgetCachedMessagesBy(guildId, authorId) {
+async function forgetCachedMessagesBy(guildId, authorId) {
     for (let i = cacheBuffer.length - 1; i >= 0; i--) {
         if (cacheBuffer[i].guild_id === guildId && cacheBuffer[i].author_id === authorId) cacheBuffer.splice(i, 1);
     }
-    if (supabase) {
-        supabase.from('message_cache').delete().eq('guild_id', guildId).eq('author_id', authorId).then(({ error }) => { if (error) console.error('message cache forget error:', error.message); }, () => null);
-    }
+    const { error } = database.from('message_cache').delete().eq('guild_id', guildId).eq('author_id', authorId).execute();
+    if (error) console.error('message cache forget error:', error.message);
 }
 
 let heartbeatEnabled = false;
 
 async function loadLastSeen() {
-    if (supabase) {
-        const { data } = await supabase.from('bot_state').select('value').eq('key', 'last_seen').maybeSingle();
+    if (database) {
+        const { data } = await database.from('bot_state').select('value').eq('key', 'last_seen').maybeSingle();
         if (data?.value?.at) return Math.max(Number(data.value.at), lastSeenLocal ?? 0);
     }
     return lastSeenLocal;
@@ -1975,7 +2007,8 @@ async function loadLastSeen() {
 async function saveLastSeen(at = Date.now()) {
     lastSeenLocal = at;
     saveStateNow();
-    if (supabase) await supabase.from('bot_state').upsert({ key: 'last_seen', value: { at }, updated_at: new Date(at).toISOString() }, { onConflict: 'key' });
+    const { error } = await database.from('bot_state').upsert({ key: 'last_seen', value: { at }, updated_at: new Date(at).toISOString() }, { onConflict: 'key' });
+    if (error) throw error;
 }
 
 const SNAPSHOT_FILE = nodePath.join(DATA_DIR, 'snapshots.json');
@@ -1998,15 +2031,15 @@ async function saveSnapshots() {
     } catch (err) {
         console.error('could not write snapshots:', err.message);
     }
-    if (supabase && Object.keys(all).length) {
-        const { error } = await supabase.from('guild_snapshots').upsert(Object.entries(all).map(([guild_id, data]) => ({ guild_id, data, updated_at: new Date().toISOString() })), { onConflict: 'guild_id' });
-        if (error) console.error('snapshot save error:', error.message);
+    if (database && Object.keys(all).length) {
+        const { error } = await database.from('guild_snapshots').upsert(Object.entries(all).map(([guild_id, data]) => ({ guild_id, data, updated_at: new Date().toISOString() })), { onConflict: 'guild_id' });
+        if (error) throw error;
     }
 }
 
 async function loadSnapshot(guildId) {
-    if (supabase) {
-        const { data } = await supabase.from('guild_snapshots').select('data').eq('guild_id', guildId).maybeSingle();
+    if (database) {
+        const { data } = await database.from('guild_snapshots').select('data').eq('guild_id', guildId).maybeSingle();
         if (data?.data) return data.data;
     }
     try { return JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))[guildId] ?? null; } catch { return null; }
@@ -2046,18 +2079,17 @@ async function flushAll() {
 }
 
 async function pruneIndex() {
-    if (!supabase) return;
-    const { error } = await supabase.from('message_index').delete().lt('created_at', new Date(Date.now() - INDEX_WINDOW_MS).toISOString());
+    if (!database) return;
+    const { error } = await database.from('message_index').delete().lt('created_at', new Date(Date.now() - INDEX_WINDOW_MS).toISOString());
     if (error) console.error('message index prune error:', error.message);
-    const { error: cacheError } = await supabase.from('message_cache').delete().lt('created_at', new Date(Date.now() - CACHE_TTL_MS).toISOString());
-    if (cacheError) console.error('message cache prune error:', cacheError.message);
+    await pruneCache(database);
 }
 
 async function getIndexedRefs(guildId, userId) {
     await flushIndex();
     const refs = [];
     for (let from = 0; from < 3000; from += 1000) {
-        const { data, error } = await supabase
+        const { data, error } = await database
             .from('message_index')
             .select('channel_id, message_id, has_attachments')
             .eq('guild_id', guildId)
@@ -2172,9 +2204,9 @@ async function deleteSnapshotMessages(guild, messages) {
             else await channel.bulkDelete(chunk, true).catch(err => console.error('ban cleanup delete error:', err.message));
         }
     }));
-    if (supabase) {
+    if (database) {
         for (let i = 0; i < messages.length; i += 200) {
-            await supabase.from('message_index').delete().eq('guild_id', guild.id).in('message_id', messages.slice(i, i + 200).map(m => m.id));
+            await database.from('message_index').delete().eq('guild_id', guild.id).in('message_id', messages.slice(i, i + 200).map(m => m.id));
         }
     }
 }
@@ -2197,7 +2229,7 @@ async function eraseMessages(channel, ids) {
 async function urgentPurge(guild, userId, days, banned) {
     let removed = 0;
     await flushIndex();
-    const newest = supabase ? await supabase.from('message_index').select('channel_id, message_id').eq('guild_id', guild.id).eq('user_id', userId).order('created_at', { ascending: false }).limit(10).then(r => r.data || [], () => []) : [];
+    const newest = database ? await database.from('message_index').select('channel_id, message_id').eq('guild_id', guild.id).eq('user_id', userId).order('created_at', { ascending: false }).limit(10).then(r => r.data || [], () => []) : [];
     if (!(await banned)) return 0;
 
     const quick = new Map();
@@ -2327,7 +2359,7 @@ async function searchUserMessages(guild, userId, { sinceMs = 0, channelId, befor
         try {
             responses = await Promise.all(Array.from({ length: SEARCH_PARALLEL }, (_, i) => requestPage(i * SEARCH_PAGE)));
         } catch (err) {
-            return { ok: false, total, error: err.message };
+            return { ok: false, total, error: 'request failed' };
         }
         const notReady = responses.find(res => res?.code === 110000);
         if (notReady) {
@@ -2479,8 +2511,8 @@ async function finalizeBan(guild, pending, { save, by }) {
     if (save) {
         const result = await archiveAttachments(guild, messages, pending, target);
         if (result.refs.length) {
-            const { data: row } = await supabase.from('infractions').select('evidence_urls').eq('guild_id', pending.guild_id).eq('case_number', pending.case_number).maybeSingle();
-            await supabase.from('infractions').update({ evidence_urls: [...(row?.evidence_urls || []), ...result.refs] }).eq('guild_id', pending.guild_id).eq('case_number', pending.case_number);
+            const { data: row } = await database.from('infractions').select('evidence_urls').eq('guild_id', pending.guild_id).eq('case_number', pending.case_number).maybeSingle();
+            await database.from('infractions').update({ evidence_urls: [...(row?.evidence_urls || []), ...result.refs] }).eq('guild_id', pending.guild_id).eq('case_number', pending.case_number);
         }
         summary = `archived ${result.archived} file(s) in the log channel${result.failed ? `, ${result.failed} failed` : ''}${result.skipped.length ? `, ${result.skipped.length} too large to re-upload` : ''}.`;
         fields.push({ name: 'archived / failed', value: `${result.archived} / ${result.failed}`, inline: true });
@@ -2492,7 +2524,7 @@ async function finalizeBan(guild, pending, { save, by }) {
         summary += ` ${messages.length} message(s) deleted.`;
     }
 
-    await supabase.from('pending_bans').update({ status: 'done' }).eq('id', pending.id);
+    await database.from('pending_bans').update({ status: 'done' }).eq('id', pending.id);
     await editBanPrompt(guild, pending, `${summary} (infraction #${pending.case_number})${by ? `, decided by <@${by.id}>` : ''}`);
     await sendLog(guild, {
         title: `infraction #${pending.case_number}: ${save ? 'attachments archived' : 'attachments not saved'}`,
@@ -2505,13 +2537,13 @@ async function finalizeBan(guild, pending, { save, by }) {
 }
 
 async function claimPendingBan(id) {
-    const { data } = await supabase.from('pending_bans').update({ status: 'processing' }).eq('id', id).eq('status', 'awaiting').select().maybeSingle();
+    const { data } = await database.from('pending_bans').update({ status: 'processing' }).eq('id', id).eq('status', 'awaiting').select().maybeSingle();
     return data || null;
 }
 
 async function sweepPendingBans() {
-    if (!supabase) return;
-    const { data, error } = await supabase.from('pending_bans').select('id').eq('status', 'awaiting').lt('deadline', new Date().toISOString());
+    if (!database) return;
+    const { data, error } = await database.from('pending_bans').select('id').eq('status', 'awaiting').lt('deadline', new Date().toISOString());
     if (error) return console.error('pending ban sweep error:', error.message);
     for (const { id } of data) {
         const pending = await claimPendingBan(id);
@@ -2626,7 +2658,7 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
         }
         console.log(`ban cleanup #${infraction.case_number}: search ${searched.ok ? `${searched.total} found in ${searchDone - searchStarted}ms` : `failed (${searched.error}), swept instead`}, index check ${indexedAt - searchDone}ms (${indexed.length} refs, ${indexOnly} found only there, ${quickCount} deleted without fetching), rescan of the command channel found ${leftBehind} left, all done at ${Date.now() - startedAt}ms, ${collected.length} messages total`);
         forgetCachedMessagesBy(guild.id, target.id);
-        if (supabase) await supabase.from('message_index').delete().eq('guild_id', guild.id).eq('user_id', target.id);
+        if (database) await database.from('message_index').delete().eq('guild_id', guild.id).eq('user_id', target.id);
         deleteFailures = removal.errors;
         messages = collected.sort((x, y) => x.createdTimestamp - y.createdTimestamp);
         prefetched = prefetcher.done();
@@ -2686,8 +2718,8 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
         if (attachments.length) {
             const result = await archiveAttachments(guild, messages, { case_number: infraction.case_number }, target, prefetched);
             if (result.refs.length) {
-                const { data: row } = await supabase.from('infractions').select('evidence_urls').eq('guild_id', guild.id).eq('case_number', infraction.case_number).maybeSingle();
-                await supabase.from('infractions').update({ evidence_urls: [...(row?.evidence_urls || []), ...result.refs] }).eq('guild_id', guild.id).eq('case_number', infraction.case_number);
+                const { data: row } = await database.from('infractions').select('evidence_urls').eq('guild_id', guild.id).eq('case_number', infraction.case_number).maybeSingle();
+                await database.from('infractions').update({ evidence_urls: [...(row?.evidence_urls || []), ...result.refs] }).eq('guild_id', guild.id).eq('case_number', infraction.case_number);
             }
             archivedFiles = result.archived;
             if (!archivedFiles) {
@@ -2750,7 +2782,7 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
         return container;
     };
 
-    const { data: pending, error } = await supabase.from('pending_bans').insert({
+    const { data: pending, error } = await database.from('pending_bans').insert({
         guild_id: guild.id,
         case_number: infraction.case_number,
         target_user_id: target.id,
@@ -2773,7 +2805,7 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
         ? await logChannel.send({ flags: V2_FLAG, components: [...modPing.components, promptContainer(), row], allowedMentions: modPing.mentions }).catch(err => { console.error('ban prompt container error:', err.message); return null; })
         : null;
     if (!sent) sent = await logChannel.send({ ...modPing.content, embeds: [promptEmbed()], components: [row], allowedMentions: modPing.mentions });
-    await supabase.from('pending_bans').update({ prompt_channel_id: sent.channelId, prompt_message_id: sent.id }).eq('id', pending.id);
+    await database.from('pending_bans').update({ prompt_channel_id: sent.channelId, prompt_message_id: sent.id }).eq('id', pending.id);
 }
 
 restoreSpool();
@@ -2795,7 +2827,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
         process.exit(0);
     });
 }
-setInterval(pruneIndex, 60 * 60 * 1000).unref();
+setInterval(() => pruneIndex().catch(err => console.error('prune error:', err.message)), 60 * 60 * 1000).unref();
 setInterval(() => sweepPendingBans().catch(err => console.error(err)), 60 * 1000).unref();
 setInterval(() => sweepRemovedGuilds().catch(err => console.error('removed guild sweep error:', err.message)), 60 * 60 * 1000).unref();
 setInterval(() => sweepTimedPunishments().catch(err => console.error('timed punishment sweep error:', err)), 60 * 1000).unref();
@@ -2816,14 +2848,21 @@ async function resolveEvidence(guild, entries) {
     return links;
 }
 
+const pendingDeleteAudits = new Map();
 async function findMessageDeleter(guild, authorId, channelId) {
-    await new Promise(r => setTimeout(r, 1200));
+    const observed = Date.now();
+    if (!pendingDeleteAudits.has(guild.id)) {
+        const pending = new Promise(resolve => setTimeout(resolve, 1200))
+            .then(() => guild.fetchAuditLogs({ type: AuditLogEvent.MessageDelete, limit: 10 }))
+            .finally(() => pendingDeleteAudits.delete(guild.id));
+        pendingDeleteAudits.set(guild.id, pending);
+    }
     try {
-        const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MessageDelete, limit: 10 });
+        const logs = await pendingDeleteAudits.get(guild.id);
         const entry = logs.entries.find(e => e.target?.id === authorId
             && (!e.extra?.channel || e.extra.channel.id === channelId)
-            && Date.now() - e.createdTimestamp < 15000);
-        return entry ? { kind: 'mod', executor: entry.executor } : { kind: 'self' };
+            && Math.abs(observed - e.createdTimestamp) < 15000);
+        return entry ? { kind: 'mod', executor: entry.executor } : { kind: 'unmatched' };
     } catch {
         return { kind: 'unknown' };
     }
@@ -2945,18 +2984,17 @@ async function executePurge(interaction, toDelete, { label, detailFields = [] })
         return interaction.editReply('logging failed. purge aborted.');
     }
 
-    toDelete.forEach(m => suppressedDeletes.add(m.id));
-
     const fourteenDaysAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
     const recent = toDelete.filter(m => m.createdTimestamp > fourteenDaysAgo);
     const old = toDelete.filter(m => m.createdTimestamp <= fourteenDaysAgo);
 
     for (let i = 0; i < recent.length; i += 100) {
-        await interaction.channel.bulkDelete(recent.slice(i, i + 100).map(m => m.id));
+        const ids = recent.slice(i, i + 100).map(m => m.id);
+        await deleteWithPurgeLog(ids, () => interaction.channel.bulkDelete(ids));
     }
 
     for (const m of old) {
-        await m.delete().catch(() => null);
+        await deleteWithPurgeLog([m.id], () => m.delete()).catch(() => null);
         await new Promise(r => setTimeout(r, 1000));
     }
 
@@ -3040,17 +3078,17 @@ async function handleAutocomplete(interaction) {
         if (custom && !presets.includes(typed)) choices.unshift({ name: custom.label, value: typed });
     } else if ((ruleCommands.includes(commandName) && focused.name === 'rule') || (commandName === 'rule' && focused.name === 'id')) {
         const serverRules = await getServerRules(guildId);
-        choices = serverRules
+        choices = (ruleCommands.includes(commandName) ? ruleCitationChoices(serverRules) : serverRules)
             .filter(r => !typed || r.id.toLowerCase().includes(typed) || (r.label || '').toLowerCase().includes(typed))
             .map(r => ({ name: `${r.id}: ${r.label}`.slice(0, 100), value: r.id }));
         if ((commandName === 'infraction' || ruleCommands.includes(commandName)) && (!typed || 'custom'.includes(typed))) {
             choices.unshift({ name: 'custom: no rule, just a reason', value: 'custom' });
         }
-    } else if (commandName === 'infraction' && focused.name === 'id' && supabase) {
+    } else if (commandName === 'infraction' && focused.name === 'id' && database) {
         const perms = interaction.memberPermissions;
         const isMod = perms && (perms.has(PermissionFlagsBits.ManageMessages) || perms.has(PermissionFlagsBits.Administrator));
         if (!isMod) return interaction.respond([]);
-        const { data } = await supabase
+        const { data } = await database
             .from('infractions')
             .select('case_number, target_user_id, rule_id, status')
             .eq('guild_id', guildId)
@@ -3101,9 +3139,79 @@ async function refuseInfractionButton(interaction, isMod) {
     return null;
 }
 
+const { createForward, parseForward } = require('./forward');
+const handleForward = createForward({
+    check: checkOutbound,
+    log(guild, user, message, sent) {
+        logInBackground(guild, {
+            title: 'message forwarded by okite',
+            kind: 'moderation',
+            color: COLORS.action,
+            fields: [
+                { name: 'moderator', value: who(user), inline: true },
+                { name: 'original', value: message.url },
+                { name: 'forwarded to', value: sent.map(m => `<#${m.channelId}>`).join(', ') }
+            ]
+        });
+    }
+});
+
+const { handleReaction } = require('./reaction-picker');
+function logReaction(interaction, target, emoji) {
+    logInBackground(interaction.guild, {
+        title: 'staff reaction',
+        kind: 'moderation',
+        color: COLORS.action,
+        fields: [
+            { name: 'moderator', value: who(interaction.user), inline: true },
+            { name: 'channel', value: `<#${interaction.channelId}>`, inline: true },
+            { name: 'reaction', value: String(emoji) },
+            { name: 'jump', value: target.url }
+        ]
+    });
+}
+
+const { relayCommand } = require('./relay-command');
+const { prefixTarget, readTarget, direct: directUser } = require('./prefix-target');
+const { replyModal, createReplies } = require('./staff-reply');
+function relayStaffCommand(interaction, sent, content) {
+    return relayCommand({ interaction, sent, content, botId: client.user.id, commands: COMMAND_WORDS, getPrefix, getAliases, dispatch: handlePrefixMessage });
+}
+const handleStaffReply = createReplies({
+    relay: relayStaffCommand,
+    check: checkOutbound,
+    request: fetchAttachment,
+    log(interaction, targetMessage, replyText, attachmentUrl, followUp) {
+        logInBackground(interaction.guild, {
+            title: 'staff reply',
+            kind: 'moderation',
+            color: COLORS.action,
+            fields: [
+                { name: 'moderator', value: who(interaction.user), inline: true },
+                { name: 'replied to', value: who(targetMessage.author), inline: true },
+                { name: 'channel', value: `<#${interaction.channelId}>`, inline: true },
+                { name: 'original', value: clip(targetMessage.content), code: !!targetMessage.content },
+                ...(replyText ? [{ name: 'reply', value: clip(replyText), code: true }] : []),
+                ...(followUp ? [{ name: 'follow-up', value: clip(followUp), code: true }] : []),
+                ...(attachmentUrl ? [{ name: 'attachment', value: attachmentUrl }] : []),
+                { name: 'jump', value: targetMessage.url }
+            ]
+        });
+    }
+});
+
 async function handleInteraction(interaction) {
+    if (interaction.isChannelSelectMenu?.() && interaction.customId.startsWith('forwardpick:')) return;
     if (interaction.isButton?.() && interaction.customId.startsWith('suggest_')) return;
     if (interaction.isAutocomplete?.()) return handleAutocomplete(interaction).catch(() => interaction.respond([]).catch(() => null));
+    if (!interaction.guildId && interaction.isButton?.() && /^dminvite:\d+$/.test(interaction.customId)) {
+        const guild = client.guilds.cache.get(interaction.customId.split(':')[1]);
+        const code = guild?.available && guild.vanityURLCode;
+        return interaction.reply({
+            content: code ? `https://discord.gg/${code}` : 'invite unavailable.',
+            flags: MessageFlags.Ephemeral
+        });
+    }
     if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appeal|appealnext|appealmodal):/.test(interaction.customId)) return handleAppealStart(interaction);
     if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appealdecide|appealdeny):/.test(interaction.customId)) return handleAppealDecision(interaction);
     if (interaction.isButton?.() && interaction.customId.startsWith('appealreview:')) return reviewAppealCase(interaction);
@@ -3122,7 +3230,7 @@ async function handleInteraction(interaction) {
     if (interaction.isButton?.() && interaction.customId.startsWith('wdx:')) return handleWatchdogButton(interaction);
     if (interaction.isButton?.() && interaction.customId.startsWith('casespage:')) {
         if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
-        if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
+        if (!database) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
         await interaction.deferUpdate().catch(() => null);
         const wanted = Number(interaction.customId.split(':')[1]) || 0;
         const recent = await recentCases(interaction.guild, wanted).catch(() => null);
@@ -3261,11 +3369,11 @@ async function handleInteraction(interaction) {
             const wanted = options.getBoolean('enabled');
             const current = (await getAutoPurge(guildId)).messageLogs;
             if (wanted === null || wanted === undefined) {
-                return interaction.reply({ content: `message logs are **${current ? 'on' : 'off'}**. when on, okite keeps a 72 hour copy of messages so edits and deletes are logged with their text, and ban transcripts are built; when off (the default) nothing is stored and none of that happens.`, ephemeral: true });
+                return interaction.reply({ content: `message logs are **${current ? 'on' : 'off'}**. when on, okite caches messages for ${CACHE_DAYS} days for edit and delete logs. the separate ban transcript index lasts 7 days. logging is off by default.`, ephemeral: true });
             }
             if (Boolean(current) === wanted) return alreadySet(interaction, `message logs are already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'messagelogs', wanted);
-            const replied = interaction.reply({ content: `message logs are now **${wanted ? 'on' : 'off'}**.${wanted ? '' : ' messages already stored are removed within 72 hours.'}`, ephemeral: true });
+            const replied = interaction.reply({ content: `message logs are now **${wanted ? 'on' : 'off'}**. cached messages expire after ${CACHE_DAYS} days, the separate ban index after 7 days.`, ephemeral: true });
             logInBackground(interaction.guild, {
                 title: 'message logs changed',
                 kind: 'server',
@@ -3373,7 +3481,7 @@ async function handleInteraction(interaction) {
                     { name: 'now', value: now.channelId ? `<#${now.channelId}> / ${now.action}` : 'off', inline: true }
                 ]
             });
-            return interaction.reply({ content: `${describeExtras.honeypot(now)}${missing.length ? `\nokite is missing ${missing.join(', ')}, so it cannot act yet.` : ''}`, ephemeral: true });
+            return interaction.reply({ content: `${describeExtras.honeypot(now)}${missing.length ? `\nmissing ${missing.join(', ')}; inactive until granted` : ''}`, ephemeral: true });
         }
 
         if (commandName === 'modrole') {
@@ -3430,7 +3538,7 @@ async function handleInteraction(interaction) {
             if (!role || !target) return interaction.reply({ content: 'pick a user and a role.', ephemeral: true });
             if (role.id === guild.id) return interaction.reply({ content: 'everyone has @everyone, it can\'t be given or taken.', ephemeral: true });
             if (role.managed) return interaction.reply({ content: `<@&${role.id}> belongs to a bot or integration, so it can't be given or taken by hand.`, ephemeral: true, allowedMentions: { parse: [] } });
-            if (me.roles.highest.comparePositionTo(role) <= 0) return interaction.reply({ content: `<@&${role.id}> is at or above okite's top role, so okite can't manage it. move okite's role higher first.`, ephemeral: true, allowedMentions: { parse: [] } });
+            if (me.roles.highest.comparePositionTo(role) <= 0) return interaction.reply({ content: `<@&${role.id}> is at or above okite's top role`, ephemeral: true, allowedMentions: { parse: [] } });
             if (!isOwner && interaction.member.roles.highest.comparePositionTo(role) <= 0) return interaction.reply({ content: `<@&${role.id}> is as high as your top role or higher.`, ephemeral: true, allowedMentions: { parse: [] } });
             const lacking = perms.missing(role.permissions);
             if (!isOwner && !perms.has(PermissionFlagsBits.Administrator) && lacking.length) {
@@ -3473,7 +3581,7 @@ async function handleInteraction(interaction) {
                 const channel = options.getChannel('channel');
                 if (!channel?.isTextBased?.()) return interaction.reply({ content: 'appeals need a text channel.', ephemeral: true });
                 if (!channel.permissionsFor(interaction.guild.members.me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
-                    return interaction.reply({ content: `okite cannot send messages in <#${channel.id}>. give it View Channel and Send Messages there first.`, ephemeral: true });
+                    return interaction.reply({ content: `missing View Channel / Send Messages in <#${channel.id}>`, ephemeral: true });
                 }
                 update.appealsEnabled = true;
                 update.appealsChannelId = channel.id;
@@ -3523,7 +3631,7 @@ async function handleInteraction(interaction) {
             }
             const reset = /^(reset|default|clear)$/i.test(input.trim());
             const parsed = reset ? { zone: null } : parseTimezone(input);
-            if (!parsed) return interaction.reply({ content: `\`${clip(input, 40)}\` is not a time zone. use an offset like \`UTC+5:30\` or \`-4\`, or a name like \`Asia/Kolkata\`.`, ephemeral: true });
+            if (!parsed) return interaction.reply({ content: `invalid timezone \`${clip(input, 40)}\`; use \`UTC+5:30\`, \`-4\`, or \`Asia/Kolkata\``, ephemeral: true });
             if ((parsed.zone || DEFAULT_ZONE) === current) return alreadySet(interaction, `the timezone is already **${current}**; ${now()}.`);
             await setAutoPurge(guildId, 'timezone', parsed.zone);
             zone = parsed.zone || DEFAULT_ZONE;
@@ -3583,7 +3691,7 @@ async function handleInteraction(interaction) {
             const logChannelIds = [...new Set([...Object.values(LOG_KINDS).map(k => (guildConfig && guildConfig[k]) || config[k]), process.env.LOG_CHANNEL_ID].filter(Boolean))];
             let result;
             try { result = await auditGuild(interaction.guild, { logChannelIds }); }
-            catch (err) { return interaction.editReply({ content: `the audit failed: ${err.message}` }); }
+            catch (err) { return interaction.editReply({ content: `the audit failed.` }); }
             return interaction.editReply(renderAudit(interaction.guild, result));
         }
 
@@ -3608,17 +3716,17 @@ async function handleInteraction(interaction) {
                     clearTimeout(timer);
                 }
             };
-            const [supabaseMs, mongoMs] = await Promise.all([
-                supabase ? timed(async () => { const { error } = await supabase.from('infractions').select('case_number').limit(1); if (error) throw error; }) : null,
+            const [sqliteMs, mongoMs] = await Promise.all([
+                database ? timed(async () => { const { error } = await database.from('infractions').select('case_number').limit(1); if (error) throw error; }) : null,
                 process.env.MONGODB_URI ? timed(() => Guild.findOne({ guildId: '0' }).lean()) : null
             ]);
             const ws = client.ws?.ping;
             const lines = [
                 `**websocket:** ${typeof ws === 'number' && ws >= 0 ? `${Math.round(ws)} ms` : 'not measured yet'}`,
                 ...(!singleReply ? [`**api:** ${apiMs} ms`] : []),
-                ...(supabaseMs ? [`**supabase:** ${supabaseMs}`] : []),
+                ...(sqliteMs ? [`**sqlite:** ${sqliteMs}`] : []),
                 ...(mongoMs ? [`**mongodb:** ${mongoMs}`] : []),
-                ...(!supabaseMs && !mongoMs ? ['**database:** not configured'] : []),
+                ...(!sqliteMs && !mongoMs ? ['**database:** not configured'] : []),
                 `**uptime:** ${formatDuration(process.uptime() * 1000)}`,
                 ...(viaHttp ? [`**http ack:** ${Date.now() - started} ms`, 'http: ok'] : [])
             ];
@@ -3628,9 +3736,9 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'logchannels') {
             const guildConfig = process.env.MONGODB_URI ? await Guild.findOne({ guildId }) : null;
-            const lines = Object.entries(LOG_KINDS).map(([kind, key]) => {
-                const id = (guildConfig && guildConfig[key]) || config[key] || (kind === 'general' ? process.env.LOG_CHANNEL_ID : null);
-                const shown = id ? `<#${id}>` : (kind === 'general' ? 'not set (falls back to a channel named logs or mod-logs)' : 'not set (uses general)');
+            const lines = Object.keys(LOG_KINDS).map(kind => {
+                const { id, type } = logDestination(kind, guildConfig);
+                const shown = id ? `<#${id}>${type === kind ? '' : ` (uses ${type})`}` : 'not set (falls back to a channel named logs or mod-logs)';
                 return `**${kind}**: ${shown}`;
             });
             return interaction.reply({ content: lines.join('\n'), ephemeral: true });
@@ -3662,9 +3770,10 @@ async function handleInteraction(interaction) {
                 config[key] = value;
                 fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
             }
+            const fallback = kind === 'purge' ? 'messages, then general' : kind === 'general' ? 'a channel named logs or mod-logs' : 'general';
             const replied = reset
-                ? interaction.reply({ content: `${kind} log channel cleared${kind === 'general' ? ' (falls back to a channel named logs or mod-logs).' : ', it now uses the general log channel.'}`, ephemeral: true })
-                : interaction.reply({ content: `${kind} log channel set to <#${channel.id}>.${kind === 'general' ? '' : ' (falls back to the general log channel if unset)'}`, ephemeral: true });
+                ? interaction.reply({ content: `${kind} log channel cleared (falls back to ${fallback}).`, ephemeral: true })
+                : interaction.reply({ content: `${kind} log channel set to <#${channel.id}>.${kind === 'general' ? '' : ` (falls back to ${fallback} if unset)`}`, ephemeral: true });
             sendLog(interaction.guild, {
                 title: reset ? `${kind} log channel cleared` : `${kind} log channel changed`,
                 kind: 'server',
@@ -3750,7 +3859,27 @@ async function handleInteraction(interaction) {
             }
 
             if (subcommand === 'list') {
-                return interaction.reply({ ...renderRuleList(await getServerRules(guildId), 0, await guildLook(interaction.guild)), ephemeral: true });
+                const serverRules = await getServerRules(guildId);
+                const query = options.getString('query');
+                if (query) {
+                    return interaction.reply({
+                        ...renderRuleSearch(serverRules, query, 0, await guildLook(interaction.guild)),
+                        ephemeral: true,
+                        allowedMentions: { parse: [] }
+                    });
+                }
+                const id = options.getString('id')?.trim();
+                if (!id) return interaction.reply({ ...renderRuleList(serverRules, 0, await guildLook(interaction.guild)), ephemeral: true });
+                const { rule, block } = matchRule(serverRules, id);
+                if (!rule) {
+                    return interaction.reply({ content: `rule **${plainText(clip(id, 80))}** not found.`, ephemeral: true, allowedMentions: { parse: [] } });
+                }
+                if (!USE_CONTAINERS) {
+                    const heading = ruleLabel(rule.id, plainText(stripRulePrefix(rule.label) || rule.label));
+                    const body = ruleBody(rule.text) || rule.desc;
+                    return interaction.reply({ content: clip([heading, body].filter(Boolean).join('\n'), 2000), ephemeral: true, allowedMentions: { parse: [] } });
+                }
+                return interaction.reply({ ...renderRuleList(block ?? [rule], 0, { ...await guildLook(interaction.guild), showCount: false, ruleFilter: rule.id }), ephemeral: true, allowedMentions: { parse: [] } });
             }
         }
 
@@ -3764,14 +3893,14 @@ async function handleInteraction(interaction) {
             if (typed.length > 32) return interaction.reply({ content: 'nickname too long (32 chars)', ephemeral: true });
             const member = await interaction.guild.members.fetch(target.id).catch(() => null);
             if (!member) return interaction.reply({ content: 'that user isn\'t in this server.', ephemeral: true });
-            if (!member.manageable) return interaction.reply({ content: 'okite can\'t change that nickname (their top role is above okite\'s, or they own the server).', ephemeral: true });
+            if (!member.manageable) return interaction.reply({ content: 'cannot edit nickname (role hierarchy / owner)', ephemeral: true });
             if (member.id !== interaction.user.id && interaction.guild.ownerId !== interaction.user.id && interaction.member.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
                 return interaction.reply({ content: 'their top role is as high as yours or higher.', ephemeral: true });
             }
             const before = member.displayName;
             const clearing = /^(reset|clear)$/i.test(typed);
             try { await member.setNickname(clearing ? null : typed, `${interaction.user.tag ?? interaction.user.username}: setnick`); }
-            catch (err) { return interaction.reply({ content: `nickname change failed: ${err.message}`, ephemeral: true }); }
+            catch (err) { return interaction.reply({ content: `nickname change failed.`, ephemeral: true }); }
             logInBackground(interaction.guild, {
                 title: 'nickname set by moderator',
                 kind: 'moderation',
@@ -3806,7 +3935,7 @@ async function handleInteraction(interaction) {
             }
             if (seconds === before) return alreadySet(interaction, `slowmode in <#${channel.id}> is already **${seconds ? formatDuration(seconds * 1000) : 'off'}**.`);
             try { await channel.setRateLimitPerUser(seconds, `${interaction.user.tag ?? interaction.user.username}: slowmode ${sub}`); }
-            catch (err) { return interaction.reply({ content: `slowmode change failed: ${err.message}`, ephemeral: true }); }
+            catch (err) { return interaction.reply({ content: `slowmode change failed.`, ephemeral: true }); }
             if (sub === 'revert') slowmodeBefore.delete(channel.id); else slowmodeBefore.set(channel.id, before);
             const show = (n) => (n ? formatDuration(n * 1000) : 'off');
             logInBackground(interaction.guild, {
@@ -3824,7 +3953,7 @@ async function handleInteraction(interaction) {
         }
 
         if (commandName === 'sendmessage') {
-            if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
+            if (!perms?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: 'requires **Administrator**.', ephemeral: true });
             const channel = options.getChannel('channel');
             const content = options.getString('message');
             const files = RELAY_FILE_SLOTS.map(slot => options.getAttachment(slot)).filter(Boolean);
@@ -3842,17 +3971,16 @@ async function handleInteraction(interaction) {
             if (files.some(f => !/^(cdn\.discordapp\.com|media\.discordapp\.net)$/.test(new URL(f.url).hostname))) return interaction.reply({ content: 'those attachments are not on discord\'s cdn, so okite won\'t relay them.', ephemeral: true });
             await interaction.deferReply({ ephemeral: true });
             const wantsPing = /@(everyone|here)\b/.test(content || '');
-            const isAdmin = perms.has(PermissionFlagsBits.Administrator) || interaction.guild.ownerId === interaction.user.id;
-            const canPing = wantsPing && isAdmin && channel.permissionsFor(interaction.guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
-            const pingNote = !wantsPing || canPing ? '' : isAdmin ? ' okite lacks Mention Everyone there, so it went out without the ping.' : ' only admins can ping everyone through okite, so it went out without the ping.';
+            const canPing = wantsPing && channel.permissionsFor(interaction.guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
+            const pingNote = !wantsPing || canPing ? '' : ' okite lacks Mention Everyone there, so it went out without the ping.';
             let sent;
             try {
                 sent = await channel.send({
                     content: content?.trim() ? content.slice(0, 2000) : undefined,
                     files: files.map(f => ({ attachment: f.url, name: f.name, description: f.description ?? undefined })),
-                    allowedMentions: { parse: canPing ? ['everyone'] : [] }
+                    allowedMentions: { parse: canPing ? ['users', 'roles', 'everyone'] : ['users', 'roles'] }
                 });
-            } catch (err) { return interaction.editReply(`couldn't send there: ${err.message}`); }
+            } catch (err) { return interaction.editReply('send failed'); }
             logInBackground(interaction.guild, {
                 title: 'message sent by okite',
                 kind: 'moderation',
@@ -3866,7 +3994,8 @@ async function handleInteraction(interaction) {
                     { name: 'link', value: sent.url }
                 ]
             });
-            return interaction.editReply(`sent in <#${channel.id}>${files.length ? ` with ${files.length} file${files.length === 1 ? '' : 's'}` : ''}: ${sent.url}${pingNote}`);
+            await interaction.editReply(`sent in <#${channel.id}>${files.length ? ` with ${files.length} file${files.length === 1 ? '' : 's'}` : ''}: ${sent.url}${pingNote}`);
+            return relayStaffCommand(interaction, sent, content);
         }
 
         if (commandName === 'lock' || commandName === 'unlock') {
@@ -4026,7 +4155,7 @@ async function handleInteraction(interaction) {
             }
 
             if (alreadyBanned) {
-                return interaction.editReply(`**${target.username}** is already banned${urgent ? ', so banning again cannot delete their messages. use /purge for those' : ''}.`);
+                return interaction.editReply(`**${target.username}** already banned${urgent ? '; use /purge to remove messages' : ''}`);
             }
 
             const silent = options.getBoolean('silent') ?? false;
@@ -4048,7 +4177,7 @@ async function handleInteraction(interaction) {
             } catch (err) {
                 botBans.delete(key);
                 urgentBans.delete(key);
-                return interaction.editReply(`ban failed: ${err.message}`);
+                return interaction.editReply(`ban failed.`);
             }
             setTimeout(() => botBans.delete(key), 30000).unref();
 
@@ -4066,13 +4195,13 @@ async function handleInteraction(interaction) {
 
             const logsOn = await snapshotsOn(interaction.guildId);
             const logReady = logsOn && Boolean(await getLogChannel(interaction.guild, 'citation'));
-            const askNoLog = !urgent && infraction && supabase && logsOn && !logReady;
+            const askNoLog = !urgent && infraction && database && logsOn && !logReady;
             await interaction.editReply({ components: askNoLog ? [noLogButtons(target.id, infraction.case_number)] : [], content:
                 `banned **${target.username}**${timed ? ` for ${banDuration.label}` : ''}${infraction ? ` (infraction #${infraction.case_number})` : ''}.${dmNote(dm)}` +
-                (timed && timedColumnsMissing() ? ' the database is missing the duration columns (run db/infractions_duration.sql), so this ban will not lift itself.' : '') +
+                (timed && timedColumnsMissing() ? ' the database is missing the duration columns, so this ban will not lift itself.' : '') +
                 (urgent
                     ? ' clearing their messages now, nothing is saved. if this was illegal content, report it with Discord\'s Report Message and to your national hotline.'
-                    : (!supabase ? ' (no database configured, so no transcript or snapshot.)' : !logsOn ? ` ${NO_LOGS_NOTE}` : logReady ? ' building the transcript now.' : ` ${NO_LOG_CHOICE}`))
+                    : (!database ? ' (no database configured, so no transcript or snapshot.)' : !logsOn ? ` ${NO_LOGS_NOTE}` : logReady ? ' building the transcript now.' : ` ${NO_LOG_CHOICE}`))
             });
 
             logInBackground(interaction.guild, {
@@ -4093,12 +4222,12 @@ async function handleInteraction(interaction) {
             if (purge) {
                 purge.then(async (removed) => {
                     forgetCachedMessagesBy(interaction.guildId, target.id);
-                    if (supabase) await supabase.from('message_index').delete().eq('guild_id', interaction.guildId).eq('user_id', target.id);
-                    await interaction.followUp({ content: `cleared **${removed}** message${removed === 1 ? '' : 's'} from **${target.username}**. nothing was saved.`, ephemeral: true }).catch(() => null);
+                    if (database) await database.from('message_index').delete().eq('guild_id', interaction.guildId).eq('user_id', target.id);
+                    await interaction.followUp({ content: `cleared **${removed}** message${removed === 1 ? '' : 's'} from **${target.username}**; nothing saved`, ephemeral: true }).catch(() => null);
                 }).catch(err => console.error('urgent purge error:', err));
             }
 
-            if (!urgent && infraction && supabase && logReady) {
+            if (!urgent && infraction && database && logReady) {
                 runBanSnapshot({
                     guild: interaction.guild,
                     target,
@@ -4119,7 +4248,7 @@ async function handleInteraction(interaction) {
             const users = ['user1', 'user2', 'user3']
                 .map(n => options.getUser(n))
                 .filter((u, i, arr) => u && arr.findIndex(x => x?.id === u.id) === i);
-            return runCountPurge(interaction, { count: options.getInteger('count'), users });
+            return runCountPurge(interaction, { count: options.getInteger('count'), users, keyword: options.getString('keyword'), exact: options.getBoolean('exact') ?? false });
         }
 
         if (commandName === 'obliterate') {
@@ -4130,7 +4259,7 @@ async function handleInteraction(interaction) {
             if (target.id === client.user.id) return interaction.reply({ content: selfReply(), ephemeral: true });
             const purgeRank = await outranked(interaction, target.id);
             if (purgeRank) return interaction.reply({ content: purgeRank, ephemeral: true });
-            if (userPurgeRuns.has(guildId)) return interaction.reply({ content: 'user purge already in progress.', ephemeral: true });
+            if (userPurgeRuns.has(guildId)) return interaction.reply({ content: 'obliteration already running', ephemeral: true });
             return runUserPurge(interaction, target);
         }
 
@@ -4138,7 +4267,7 @@ async function handleInteraction(interaction) {
             if (!isMod) {
                 return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
             }
-            if (!supabase) {
+            if (!database) {
                 return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
             }
 
@@ -4179,7 +4308,7 @@ async function handleInteraction(interaction) {
 
             if (sub === 'add') {
                 const target = options.getUser('user');
-                const reasonText = options.getString('reason') || 'not specified';
+                const reasonText = options.getString('reason');
                 const ruleInput = options.getString('rule');
                 if (target.id === client.user.id) return interaction.editReply(selfReply());
                 if (target.id === interaction.user.id) return interaction.editReply(pick(QUIPS.self));
@@ -4272,6 +4401,16 @@ async function handleInteraction(interaction) {
         return interaction.reply({ content: 'missing permission: **Ban Members**', ephemeral: true });
     }
 
+    if ((interaction.isMessageContextMenuCommand() && interaction.commandName === 'forward') ||
+        (interaction.isModalSubmit() && interaction.customId.startsWith('forward:'))) {
+        return handleForward(interaction);
+    }
+
+    if ((interaction.isMessageContextMenuCommand() && interaction.commandName === 'react') ||
+        (interaction.isModalSubmit() && interaction.customId.startsWith('react_modal:'))) {
+        return handleReaction(interaction, logReaction);
+    }
+
     if (interaction.isMessageContextMenuCommand()) {
         const { commandName, targetMessage, user } = interaction;
         const targetUser = targetMessage.author;
@@ -4294,7 +4433,7 @@ async function handleInteraction(interaction) {
 
             if (!interaction.channel.permissionsFor(interaction.guild.members.me).has(PermissionFlagsBits.ManageMessages)) {
                 markedpurgestarts.delete(user.id);
-                return interaction.editReply('okite is missing **Manage Messages** in this channel, cannot purge.');
+                return interaction.editReply('missing **Manage Messages** in this channel');
             }
 
             try {
@@ -4323,11 +4462,11 @@ async function handleInteraction(interaction) {
                 });
             } catch (error) {
                 console.error(error);
-                return interaction.editReply(`failed to purge messages: ${error.message}`);
+                return interaction.editReply(`failed to purge messages.`);
             }
         }
 
-        if (commandName === 'lookup') {
+        if (commandName === 'cite' || commandName === 'lookup') {
             let serverRules = rules;
             if (process.env.MONGODB_URI) {
                 const guildConfig = await Guild.findOne({ guildId: interaction.guildId });
@@ -4348,36 +4487,20 @@ async function handleInteraction(interaction) {
                 value: 'custom'
             });
 
-            const customId = `${commandName}:${targetUser.id}:${targetMessage.id}`;
+            const customId = `cite:${targetUser.id}:${targetMessage.id}`;
             const selectMenu = new StringSelectMenuBuilder()
                 .setCustomId(customId)
                 .setPlaceholder('select a rule violation')
                 .addOptions(options);
             const row = new ActionRowBuilder().addComponents(selectMenu);
             return interaction.reply({
-                content: `select a rule for **${commandName}** on **${targetUser.username}**:`,
+                content: `select a rule to cite for **${targetUser.username}**:`,
                 components: [row],
                 ephemeral: true
             });
         }
 
-        if (commandName.toLowerCase() === 'reply') {
-            const modal = new ModalBuilder()
-                .setCustomId(`reply_modal:${targetMessage.id}`)
-                .setTitle('reply as Okite');
-
-            const replyInput = new TextInputBuilder()
-                .setCustomId('reply_text')
-                .setLabel('reply message')
-                .setStyle(TextInputStyle.Paragraph)
-                .setPlaceholder('type your reply here...')
-                .setRequired(true);
-
-            const row = new ActionRowBuilder().addComponents(replyInput);
-            modal.addComponents(row);
-
-            return interaction.showModal(modal);
-        }
+        if (commandName.toLowerCase() === 'reply') return interaction.showModal(replyModal(targetMessage.id));
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('logid:')) {
@@ -4385,7 +4508,21 @@ async function handleInteraction(interaction) {
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('rulepage:')) {
-        return interaction.update(renderRuleList(await getServerRules(interaction.guildId), Number.parseInt(interaction.customId.split(':')[1], 10) || 0, await guildLook(interaction.guild)));
+        const [, rawPage, encodedQuery, encodedRule] = interaction.customId.split(':');
+        const page = Number.parseInt(rawPage, 10) || 0;
+        const serverRules = await getServerRules(interaction.guildId);
+        const look = await guildLook(interaction.guild);
+        if (encodedRule) {
+            const ruleFilter = Buffer.from(encodedRule, 'base64url').toString('utf8');
+            const { rule, block } = matchRule(serverRules, ruleFilter);
+            if (!rule) return interaction.reply({ content: 'that rule no longer exists.', ephemeral: true });
+            return interaction.update(renderRuleList(block ?? [rule], page, { ...look, showCount: false, ruleFilter }));
+        }
+        if (encodedQuery) {
+            const query = Buffer.from(encodedQuery, 'base64url').toString('utf8');
+            return interaction.update({ ...renderRuleSearch(serverRules, query, page, look), allowedMentions: { parse: [] } });
+        }
+        return interaction.update(renderRuleList(serverRules, page, look));
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('nolog_')) {
@@ -4405,7 +4542,7 @@ async function handleInteraction(interaction) {
         interaction.deferUpdate().catch(err => console.error('archive prompt acknowledgement error:', err.message));
         let note = `archive kept (infraction #${caseNumber}), decided by ${interaction.user}.`;
         if (action === 'ban_remove') {
-            const { data: row } = await supabase.from('infractions').select('evidence_urls').eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber)).maybeSingle();
+            const { data: row } = await database.from('infractions').select('evidence_urls').eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber)).maybeSingle();
             const evidence = row?.evidence_urls || [];
             let removed = 0;
             for (const ref of evidence.filter(r => r.startsWith('msg:'))) {
@@ -4413,7 +4550,7 @@ async function handleInteraction(interaction) {
                 const channel = interaction.guild.channels.cache.get(channelId) ?? await interaction.guild.channels.fetch(channelId).catch(() => null);
                 if (await channel?.messages.delete(messageId).then(() => true).catch(() => false)) removed++;
             }
-            await supabase.from('infractions').update({ evidence_urls: evidence.filter(r => !r.startsWith('msg:')) }).eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber));
+            await database.from('infractions').update({ evidence_urls: evidence.filter(r => !r.startsWith('msg:')) }).eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber));
             note = `archived files removed (${removed} post${removed === 1 ? '' : 's'}, infraction #${caseNumber}), decided by ${interaction.user}.`;
         }
         const container = isV2Message(interaction.message);
@@ -4424,7 +4561,7 @@ async function handleInteraction(interaction) {
     if (interaction.isButton() && interaction.customId.startsWith('ban_')) {
         const [action, id] = interaction.customId.split(':');
         await interaction.deferUpdate();
-        const pending = supabase ? await claimPendingBan(id) : null;
+        const pending = database ? await claimPendingBan(id) : null;
         const containerPrompt = isV2Message(interaction.message);
         if (!pending || pending.guild_id !== interaction.guildId) {
             const note = 'prompt expired or already used.';
@@ -4443,7 +4580,7 @@ async function handleInteraction(interaction) {
 
     if (interaction.isButton() && interaction.customId.startsWith('infact:')) {
         const [, action, ref] = interaction.customId.split(':');
-        if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
+        if (!database) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
 
         if (action === 'edit' || action === 'void') {
             const row = await getInfraction(interaction.guildId, Number.parseInt(ref, 10));
@@ -4495,7 +4632,7 @@ async function handleInteraction(interaction) {
 
     if (interaction.isStringSelectMenu?.() && interaction.customId === 'infopen') {
         if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
-        if (!supabase) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
+        if (!database) return interaction.reply({ content: 'infractions aren\'t configured on this instance.', ephemeral: true });
         await interaction.deferReply({ ephemeral: true });
         const row = await getInfraction(interaction.guildId, Number.parseInt(interaction.values[0], 10));
         return interaction.editReply(row ? await renderInfractionCard({ guild: interaction.guild, row }) : `infraction #${interaction.values[0]} not found.`);
@@ -4503,7 +4640,7 @@ async function handleInteraction(interaction) {
 
     if (interaction.isButton() && interaction.customId.startsWith('infpage:')) {
         const [, sub, targetId, page] = interaction.customId.split(':');
-        if (!supabase) return interaction.update({ content: 'infractions aren\'t configured on this instance.', embeds: [], components: [] });
+        if (!database) return interaction.update({ content: 'infractions aren\'t configured on this instance.', embeds: [], components: [] });
         await interaction.deferUpdate().catch(() => null);
         const target = await client.users.fetch(targetId).catch(() => ({ id: targetId, username: targetId }));
         const payload = await renderInfractionList({ guild: interaction.guild, sub, target, page: Number.parseInt(page, 10) || 0 });
@@ -4602,34 +4739,7 @@ async function handleInteraction(interaction) {
             return action === 'edit' ? editInfractionReason(interaction, id, text) : setInfractionVoid(interaction, id, true, text);
         }
 
-        if (customId.startsWith('reply_modal:')) {
-            await interaction.deferReply({ ephemeral: true });
-            const targetMessageId = customId.split(':')[1];
-            const replyText = fields.getTextInputValue('reply_text');
-
-            const targetMessage = await interaction.channel.messages.fetch(targetMessageId).catch(() => null);
-            if (!targetMessage) {
-                return interaction.editReply(`original message not found.`);
-            }
-
-            await targetMessage.reply(replyText);
-
-            logInBackground(interaction.guild, {
-                title: 'staff reply',
-                kind: 'moderation',
-                color: COLORS.action,
-                fields: [
-                    { name: 'moderator', value: who(interaction.user), inline: true },
-                    { name: 'replied to', value: who(targetMessage.author), inline: true },
-                    { name: 'channel', value: `<#${interaction.channelId}>`, inline: true },
-                    { name: 'original', value: clip(targetMessage.content), code: !!targetMessage.content },
-                    { name: 'reply', value: clip(replyText), code: true },
-                    { name: 'jump', value: targetMessage.url }
-                ]
-            });
-
-            return interaction.editReply(`reply sent.`);
-        }
+        if (customId.startsWith('reply_modal:')) return handleStaffReply(interaction);
 
         const [, action, targetUserId, targetMessageId] = customId.split(':');
         const reason = fields.getTextInputValue('reason');
@@ -4657,7 +4767,7 @@ client.on(Events.InteractionCreate, (interaction) => {
         }
         console.error('interaction error:', err);
         if (interaction.isAutocomplete?.()) return;
-        const content = `something went wrong running that (${clip(String(err.message || err), 150)}), so it may not have finished. check the log channel before running it again.`;
+        const content = `command failed. check logs.`;
         try {
             if (interaction.deferred || interaction.replied) await interaction.editReply({ content, components: [], embeds: [] });
             else await interaction.reply({ content, ephemeral: true });
@@ -4673,7 +4783,7 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
     try {
         const targetMessage = await channel.messages.fetch(targetMessageId).catch(() => null);
 
-        if (action === 'lookup') {
+        if (action === 'cite' || action === 'lookup') {
             if (!targetMessage) {
                 return interaction.editReply(`original message not found.`);
             }
@@ -4695,9 +4805,16 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
                 evidence_urls: []
             });
             const caseTag = infraction ? ` (infraction #${infraction.case_number})` : '';
-            const dm = await dmUser({ guild: interaction.guild, user: targetMessage.author, action: 'cite', reason, excerpt: targetMessage.content, infraction, moderator: interaction.user, modNote, silent });
+            const dm = await dmUser({ guild: interaction.guild, user: targetMessage.author, action: 'cite', reason: ruleId && ruleId !== 'custom' ? null : reason, rule: ruleId && ruleId !== 'custom' ? reason : null, excerpt: targetMessage.content, infraction, moderator: interaction.user, modNote, silent });
 
-            const noticePromise = targetMessage.reply(`staff notice for <@${targetMessage.author.id}>${caseTag}:\n${dashBullets(reason)}`);
+            const notice = `staff notice for <@${targetMessage.author.id}>${caseTag}:\n${dashBullets(reason)}`;
+            const noticePromise = notice.length <= 2000
+                ? targetMessage.reply(notice)
+                : targetMessage.reply({
+                    content: `staff notice for <@${targetMessage.author.id}>${caseTag}. see the attached text.`,
+                    files: [new AttachmentBuilder(Buffer.from(reason), { name: 'staff-notice.txt' })],
+                    allowedMentions: { users: [targetMessage.author.id], repliedUser: false }
+                });
             noticePromise.catch(() => null);
             const logPromise = sendLog(interaction.guild, {
                 title: infraction ? `rule citation: infraction #${infraction.case_number}` : 'rule citation',
@@ -4734,22 +4851,34 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
         }
     } catch (error) {
         console.error(error);
-        return interaction.editReply(`skill issue: ${error.message}`);
+        return interaction.editReply(`command failed.`);
     }
 }
 
-async function collectRecentMessages(channel, beforeId, count, userIds = []) {
+function purgeKeywordMatcher(keyword, exact) {
+    if (keyword === null) return null;
+    const needle = keyword.toLowerCase();
+    if (!exact) return content => content.toLowerCase().includes(needle);
+    const literal = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const word = '[\\p{L}\\p{M}\\p{N}\\p{Pc}]';
+    const pattern = new RegExp(`(?<!${word})${literal}(?!${word})`, 'u');
+    return content => pattern.test(content.toLowerCase());
+}
+
+async function collectRecentMessages(channel, beforeId, count, userIds = [], matchesKeyword = null) {
     const out = [];
     let before = beforeId;
     let scanned = 0;
-    const scanLimit = userIds.length ? 3000 : count;
+    const scanLimit = userIds.length && matchesKeyword === null ? 3000 : count;
     while (out.length < count && scanned < scanLimit) {
         const limit = Math.min(100, scanLimit - scanned);
         const batch = await channel.messages.fetch({ limit, before });
         if (batch.size === 0) break;
         scanned += batch.size;
         for (const m of batch.values()) {
-            if (out.length < count && (!userIds.length || userIds.includes(m.author.id))) out.push(m);
+            if (out.length >= count || (userIds.length && !userIds.includes(m.author.id))) continue;
+            if (matchesKeyword && !matchesKeyword(m.content ?? '')) continue;
+            out.push(m);
         }
         if (batch.size < limit) break;
         before = batch.last().id;
@@ -4771,23 +4900,31 @@ async function collectUserMessagesInChannel(channel, userIds, count, beforeId) {
     return [...found.values()].sort((x, y) => y.createdTimestamp - x.createdTimestamp).slice(0, count);
 }
 
-async function runCountPurge(interaction, { count, users = [], beforeId, extraMessages = [] }) {
+async function runCountPurge(interaction, { count, users = [], beforeId, extraMessages = [], keyword = null, exact = false }) {
     await interaction.deferReply({ ephemeral: true });
     if (!interaction.channel.permissionsFor(interaction.guild.members.me).has(PermissionFlagsBits.ManageMessages)) {
-        return interaction.editReply('okite is missing **Manage Messages** in this channel, cannot purge.');
+        return interaction.editReply('missing **Manage Messages** in this channel');
+    }
+    if (exact && keyword === null) return interaction.editReply('exact matching requires a keyword.');
+    if (keyword !== null) {
+        keyword = keyword.trim();
+        if (!keyword || keyword.length > 200) return interaction.editReply('invalid keyword (1–200 chars)');
     }
     try {
         const userIds = users.map(u => u.id);
-        const collected = (userIds.length ? await collectUserMessagesInChannel(interaction.channel, userIds, count, beforeId) : null) ?? await collectRecentMessages(interaction.channel, beforeId, count, userIds);
+        const collected = (keyword === null && userIds.length ? await collectUserMessagesInChannel(interaction.channel, userIds, count, beforeId) : null) ?? await collectRecentMessages(interaction.channel, beforeId, count, userIds, purgeKeywordMatcher(keyword, exact));
         if (collected.length === 0) return interaction.editReply('no matching messages found.');
         const toDelete = [...collected, ...extraMessages].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
         return await executePurge(interaction, toDelete, {
-            label: 'purge count',
-            detailFields: [{ name: 'mode', value: `last ${count}${users.length ? ` from ${users.map(u => u.username).join(', ')}` : ''}`, inline: true }]
+            label: keyword === null ? 'purge count' : 'purge keyword',
+            detailFields: [
+                { name: 'mode', value: `last ${count}${keyword === null ? '' : ' channel messages scanned'}${users.length ? ` from ${users.map(u => u.username).join(', ')}` : ''}`, inline: true },
+                ...(keyword === null ? [] : [{ name: 'keyword', value: plainText(keyword) }, { name: 'match', value: exact ? 'whole word or phrase' : 'substring', inline: true }])
+            ]
         });
     } catch (error) {
         console.error(error);
-        return interaction.editReply(`failed to purge messages: ${error.message}`);
+        return interaction.editReply(`failed to purge messages.`);
     }
 }
 
@@ -4826,16 +4963,22 @@ async function purgeableChannels(guild) {
 
 async function deleteUserMessages(channel, messages, state) {
     const edge = Date.now() - 13.9 * 24 * 60 * 60 * 1000;
-    for (const m of messages) suppressedDeletes.add(m.id);
     const recent = messages.filter(m => m.createdTimestamp > edge);
     const old = messages.filter(m => m.createdTimestamp <= edge);
-    const gone = (promise) => promise.then(() => 1).catch(() => { state.errors++; return 0; });
-    const count = (n) => { state.deleted += n; };
-    if (recent.length > 1) count(await channel.bulkDelete(recent.map(m => m.id), true).then(done => done.size).catch(() => { state.errors++; return 0; }));
-    else for (const m of recent) count(await gone(m.delete()));
+    if (state.cancelled) return;
+    if (recent.length > 1) {
+        const ids = recent.map(m => m.id);
+        try {
+            const done = await deleteWithPurgeLog(ids, () => channel.bulkDelete(ids, true));
+            state.deleted += done.size;
+        } catch { state.errors++; }
+    } else if (recent.length) old.unshift(recent[0]);
     for (const m of old) {
         if (state.cancelled) break;
-        count(await gone(m.delete()));
+        try {
+            await deleteWithPurgeLog([m.id], () => m.delete());
+            state.deleted++;
+        } catch { state.errors++; }
     }
 }
 
@@ -4874,7 +5017,7 @@ async function runUserPurge(interaction, target) {
     await interaction.deferReply({ ephemeral: true });
 
     const confirmRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('userpurge_confirm').setLabel(`delete everything from ${target.username}`.slice(0, 80)).setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId('userpurge_confirm').setLabel(`obliterate ${target.username}`.slice(0, 80)).setStyle(ButtonStyle.Danger),
         new ButtonBuilder().setCustomId('userpurge_cancel').setLabel('cancel').setStyle(ButtonStyle.Secondary)
     );
     const prompt = await interaction.editReply({
@@ -4882,9 +5025,9 @@ async function runUserPurge(interaction, target) {
         components: [confirmRow]
     });
     const confirmation = await prompt.awaitMessageComponent({ filter: i => i.user.id === interaction.user.id, time: 60000 }).catch(() => null);
-    if (!confirmation) return interaction.editReply({ content: 'confirmation timed out, nothing was deleted.', components: [] });
-    if (confirmation.customId === 'userpurge_cancel') return confirmation.update({ content: 'purge cancelled.', components: [] });
-    if (userPurgeRuns.has(guild.id)) return confirmation.update({ content: 'user purge already in progress.', components: [] });
+    if (!confirmation) return interaction.editReply({ content: 'confirmation timed out; nothing deleted', components: [] });
+    if (confirmation.customId === 'userpurge_cancel') return confirmation.update({ content: 'cancelled', components: [] });
+    if (userPurgeRuns.has(guild.id)) return confirmation.update({ content: 'obliteration already running', components: [] });
 
     userPurgeRuns.add(guild.id);
     const started = Date.now();
@@ -4899,17 +5042,17 @@ async function runUserPurge(interaction, target) {
             fields: [
                 { name: 'moderator', value: who(interaction.user), inline: true },
                 { name: 'user', value: who(target), inline: true },
-                { name: 'scope', value: 'every channel and thread okite can reach, all time' }
+                { name: 'scope', value: 'all accessible channels + threads; all time' }
             ]
         });
-        if (!startLogged) return confirmation.update({ content: 'logging failed. purge aborted.', components: [] });
+        if (!startLogged) return confirmation.update({ content: 'logging failed; aborted', components: [] });
 
         const stopRow = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('userpurge_stop').setLabel('stop').setStyle(ButtonStyle.Secondary));
-        await confirmation.update({ content: `scanning for **${target.username}**…`, components: [stopRow] });
+        await confirmation.update({ content: `scanning **${target.username}**…`, components: [stopRow] });
         collector = prompt.createMessageComponentCollector({ filter: i => i.user.id === interaction.user.id && i.customId === 'userpurge_stop', time: INTERACTION_LIFETIME_MS });
         collector.on('collect', i => {
             state.cancelled = true;
-            i.update({ content: 'stopping after the current batch…', components: [] }).catch(() => null);
+            i.update({ content: 'stopping after current batch…', components: [] }).catch(() => null);
         });
 
         let channels = [];
@@ -4922,14 +5065,12 @@ async function runUserPurge(interaction, target) {
             if (state.cancelled || handedOff) return;
             if (Date.now() - started > INTERACTION_LIFETIME_MS) {
                 handedOff = true;
-                interaction.editReply({ content: `still purging **${target.username}**: deleted ${state.deleted.toLocaleString()} of ${state.scanned.toLocaleString()} found so far. discord stops okite from updating this message soon, so the result will be in the purge log when it ends.`, components: [] }).catch(() => null);
+                interaction.editReply({ content: `purging **${target.username}**: ${state.deleted.toLocaleString()}/${state.scanned.toLocaleString()} deleted; updates stop here (15m limit); final result logged after completion`, components: [] }).catch(() => null);
                 return;
             }
-            const progress = searching
-                ? `found ${state.scanned.toLocaleString()} messages${searchDone ? '' : ' so far'}`
-                : `scanned ${state.scanned.toLocaleString()} messages, ${done}/${channels.length} channels done`;
-            const slow = searchDone && state.deleted < state.scanned ? ' messages over 14 days old are deleted one at a time, so the rest is slower.' : '';
-            interaction.editReply({ content: `purging **${target.username}**: ${progress}, deleted ${state.deleted.toLocaleString()}.${slow}`, components: [stopRow] }).catch(() => null);
+            const status = searching ? (searchDone ? '' : '; scanning…') : `; ${done}/${channels.length}ch`;
+            const slow = searchDone && state.deleted < state.scanned ? '; >14d deleted individually' : '';
+            interaction.editReply({ content: `purging **${target.username}**: ${state.deleted.toLocaleString()}/${state.scanned.toLocaleString()} deleted${status}${slow}`, components: [stopRow] }).catch(() => null);
         }, 5000);
 
         const queues = new Map();
@@ -4965,9 +5106,9 @@ async function runUserPurge(interaction, target) {
         }
 
         forgetCachedMessagesBy(guild.id, target.id);
-        if (supabase) await supabase.from('message_index').delete().eq('guild_id', guild.id).eq('user_id', target.id);
+        if (database) await database.from('message_index').delete().eq('guild_id', guild.id).eq('user_id', target.id);
 
-        const header = `user purge for ${target.username} (${target.id}) by ${interaction.user.username} (${interaction.user.id}) // ${state.deleted} deleted // newest first within each channel${state.truncated ? ' // transcript cut short, size limit' : ''}\n---`;
+        const header = `user purge for ${target.username} (${target.id}) by ${interaction.user.username} (${interaction.user.id}) // ${state.deleted} deleted // newest first within each channel${state.truncated ? ' // truncated (size limit)' : ''}\n---`;
         await sendLog(guild, {
             title: state.cancelled ? 'obliteration stopped' : 'obliteration completed',
             kind: 'purge',
@@ -4978,16 +5119,16 @@ async function runUserPurge(interaction, target) {
                 { name: 'deleted', value: String(state.deleted), inline: true },
                 { name: 'scanned', value: String(state.scanned), inline: true },
                 { name: 'found by', value: searched.ok ? 'discord search' : 'channel scan', inline: true },
-                { name: 'channels', value: searched.ok ? 'all' : `${done}/${channels.length}${skipped ? `, ${skipped} skipped (no access)` : ''}`, inline: true },
+                { name: 'channels', value: searched.ok ? 'all' : `${done}/${channels.length}${skipped ? `; ${skipped} skipped` : ''}`, inline: true },
                 { name: 'failures', value: String(state.errors), inline: true },
                 { name: 'took', value: formatDuration(Date.now() - started), inline: true }
             ],
             ...(state.lines.length ? { file: { name: `obliterate-${target.id}-${Date.now()}.txt`, content: `${header}\n${state.lines.join('\n')}` } } : {})
         });
-        await interaction.editReply({ content: `${state.cancelled ? 'stopped' : 'completed'}: deleted **${state.deleted.toLocaleString()}** messages from **${target.username}** ${searched.ok ? `found by search (${state.scanned.toLocaleString()} matches)` : `after scanning ${state.scanned.toLocaleString()} in ${done}/${channels.length} channels${skipped ? ` (${skipped} skipped, no access)` : ''}`}${state.errors ? `, ${state.errors} failures` : ''}.`, components: [] }).catch(() => null);
+        await interaction.editReply({ content: `${state.cancelled ? 'stopped' : 'done'}: **${state.deleted.toLocaleString()}** deleted from **${target.username}**; ${searched.ok ? `search (${state.scanned.toLocaleString()} matches)` : `scan (${state.scanned.toLocaleString()} in ${done}/${channels.length}ch${skipped ? `; ${skipped} skipped` : ''})`}${state.errors ? `; ${state.errors} failed` : ''}`, components: [] }).catch(() => null);
     } catch (error) {
         console.error('user purge error:', error);
-        await interaction.editReply({ content: `the purge hit an error: ${error.message}. ${state.deleted} messages were deleted before it stopped.`, components: [] }).catch(() => null);
+        await interaction.editReply({ content: `stopped; ${state.deleted} deleted`, components: [] }).catch(() => null);
     } finally {
         clearInterval(ticker);
         collector?.stop();
@@ -5028,7 +5169,7 @@ function fuzzyMatch(input, words) {
 
 const COMMAND_WORDS = {
     help: 'help', ping: 'ping', cite: 'cite', lookup: 'cite', purge: 'purge', ban: 'ban', massban: 'massban', lock: 'lock', unlock: 'unlock',
-    kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage',
+    kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage', forward: 'forward',
     userdms: 'userdms', dms: 'userdms', watchdog: 'watchdog', honeypot: 'honeypot', appeals: 'appeals', appeal: 'appeals', modrole: 'modrole', perms: 'perms', role: 'role', roles: 'roles', modmail: 'modmail', mm: 'modmail', reply: 'reply', r: 'reply', sreply: 'sreply', sr: 'sreply', areply: 'sreply', ar: 'sreply', modreply: 'modreply', mr: 'modreply', close: 'close', serverinfo: 'serverinfo', si: 'serverinfo', server: 'serverinfo', guildinfo: 'serverinfo', whois: 'whois', userinfo: 'whois', ui: 'whois', note: 'note', notes: 'note', modstats: 'modstats', voice: 'voice', move: 'voice', joingate: 'joingate', gate: 'joingate', lockdown: 'lockdown', setlog: 'setlog', logchannels: 'logchannels', prefix: 'prefix', autopurge: 'autopurge', autocorrect: 'autocorrect', requirerule: 'requirerule', messagelogs: 'messagelogs', bancleanup: 'bancleanup', timezone: 'timezone', tz: 'timezone',
     audit: 'security-audit', securityaudit: 'security-audit', 'security-audit': 'security-audit', obliterate: 'obliterate',
     rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', warn: 'warn', unwarn: 'unwarn', warns: 'warns', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
@@ -5056,6 +5197,8 @@ const COMMAND_PERMS = {
     voice: ['MoveMembers', 'Move Members'],
     'security-audit': ['ManageGuild', 'Manage Server'],
     perms: ['Administrator', 'Administrator'],
+    sendmessage: ['Administrator', 'Administrator'],
+    forward: ['Administrator', 'Administrator'],
     ping: null,
     serverinfo: null,
     roles: null,
@@ -5072,7 +5215,7 @@ const defaultPrefix = () => config.prefix || process.env.PREFIX || '!';
 const prefixCache = new Map();
 
 const HELP_GROUPS = [
-    ['moderation', ['ban', 'massban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage']],
+    ['moderation', ['ban', 'massban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage', 'forward']],
     ['members', ['whois', 'note', 'modmail', 'reply', 'modreply', 'close', 'modstats']],
     ['infractions', ['infraction', 'warn', 'unwarn', 'warns', 'alias']],
     ['server', ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'joingate', 'appeals', 'modrole', 'bancleanup', 'timezone', 'rule', 'perms']],
@@ -5089,7 +5232,19 @@ const RULES_PAGE_BUDGET = 3200;
 const RULES_PER_PAGE = 12;
 const ruleBody = (text) => listify(plainRuleText(text)).split('\n').filter((line, i) => !(i === 0 && /^\*\*rule\b/i.test(line.trim()))).join('\n').trim();
 
-function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: serverIcon, prefix = defaultPrefix() } = {}) {
+const RULE_SEARCH_MAX_BYTES = 60;
+
+function renderRuleSearch(serverRules, query, page, look) {
+    const needle = query.toLowerCase();
+    const matches = serverRules.filter(rule => [rule.label, rule.desc, rule.text].some(value => value?.toLowerCase().includes(needle)));
+    if (!matches.length) {
+        const message = `no rules match **${plainText(query)}**.`;
+        return USE_CONTAINERS ? { flags: V2_FLAG, components: [noticeContainer(message)] } : { content: message, components: [] };
+    }
+    return renderRuleList(matches, page, { ...look, query });
+}
+
+function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: serverIcon, showCount = true, query, ruleFilter } = {}) {
     if (!serverRules.length) return { content: 'no rules set. add one with /rule add.' };
     if (!USE_CONTAINERS) return { content: `**configured rules:**\n${serverRules.map(r => `- **${r.id}** (${r.label}): ${r.desc}`).join('\n')}` };
     const entry = (r) => {
@@ -5114,7 +5269,7 @@ function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: se
         u.subs.sort((x, y) => x.n - y.n);
         const heading = u.head
             ? `### Rule ${u.top} / ${plainText(stripRulePrefix(u.head.label) || u.head.label)} \`r${u.top}\``
-            : (u.subs.length > 1 ? `### Rule ${u.top}${u.group ? ` / ${plainText(u.group)}` : ''}` : null);
+            : (u.subs.length && (u.subs.length > 1 || ruleFilter === `r${u.top}`) ? `### Rule ${u.top}${u.group ? ` / ${plainText(u.group)}` : ''} \`r${u.top}\`` : null);
         const headBody = u.head ? (ruleBody(u.head.text) || u.head.desc || '') : '';
         u.items = [
             ...(heading ? [heading] : []),
@@ -5134,8 +5289,9 @@ function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: se
     }
     if (current.length) pages.push(current);
     const at = Math.min(Math.max(page, 0), pages.length - 1);
-    const container = containerHeader(new ContainerBuilder(), [`## ${serverName ? `${plainText(serverName)} Rules` : 'Rules'}`, `-# ${serverRules.length} ${serverRules.length === 1 ? 'rule' : 'rules'}`,
-        `-# type \`${prefix}rule list\` or use \`/rule list\` to list rules.`, `-# add / remove rules with \`/rule add\`, \`${prefix}rule remove <id>\` or \`/rule remove\`.`].join('\n'), serverIcon || okiteIcon());
+    const heading = `## ${serverName ? `${plainText(serverName)} Rules` : 'Rules'}`;
+    const count = `-# ${serverRules.length} ${serverRules.length === 1 ? 'rule' : 'rules'}${query ? ` matching “${plainText(query)}”` : ''}`;
+    const container = containerHeader(new ContainerBuilder(), showCount ? `${heading}\n${count}` : heading, serverIcon || okiteIcon());
     container.addSeparatorComponents(divider());
     pages[at].forEach((u, i) => {
         if (i > 0) container.addSeparatorComponents(divider());
@@ -5144,9 +5300,10 @@ function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: se
     const components = [container];
     if (pages.length > 1) {
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# page ${at + 1}/${pages.length}`));
+        const suffix = query ? `:${Buffer.from(query).toString('base64url')}` : ruleFilter ? `::${Buffer.from(ruleFilter).toString('base64url')}` : '';
         components.push(new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`rulepage:${at - 1}`).setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(at === 0),
-            new ButtonBuilder().setCustomId(`rulepage:${at + 1}`).setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(at >= pages.length - 1)
+            new ButtonBuilder().setCustomId(`rulepage:${at - 1}${suffix}`).setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(at === 0),
+            new ButtonBuilder().setCustomId(`rulepage:${at + 1}${suffix}`).setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(at >= pages.length - 1)
         ));
     }
     return { flags: V2_FLAG, components };
@@ -5340,7 +5497,7 @@ function aliasSlotNotes(template) {
     const top = Math.max(0, ...used);
     const skipped = Array.from({ length: top }, (_, i) => i + 1).filter(n => !used.has(n));
     const warning = skipped.length && !template.includes('$*') && !/\.\.\.>/.test(template)
-        ? ` heads up: word ${skipped.join(', ')} is not used, so it is dropped.`
+        ? ` dropped unused word ${skipped.join(', ')}`
         : '';
     return notes.length
         ? `the arguments after it are augmented to the command. ${notes.join(', ')}. any words left over are augmented to the end.${warning}`
@@ -5385,6 +5542,7 @@ async function getReplyAuthor(message) {
 }
 
 const nameScore = (typed, name) => {
+    if (name && String(typed).toLowerCase() === name.toLowerCase()) return 1;
     const a = String(typed).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const b = String(name ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     if (!a || !b) return 0;
@@ -5401,8 +5559,8 @@ async function findDepartedUsers(guild, typed) {
         const score = Math.max(...[d.username, d.globalName, d.nickname].map(n => nameScore(typed, n)));
         if (score >= 0.6 && !found.has(d.userId)) found.set(d.userId, { id: d.userId, name: d.username, score, at: d.leftAt, left: true });
     }
-    if (supabase) {
-        const { data } = await supabase.from('message_cache').select('author_id,author_name,created_at').eq('guild_id', guild.id).ilike('author_name', `%${String(typed).replace(/[%_\\]/g, '')}%`).order('created_at', { ascending: false }).limit(200).then(r => r, () => ({ data: [] }));
+    if (database) {
+        const { data } = await database.from('message_cache').select('author_id,author_name,created_at').eq('guild_id', guild.id).ilike('author_name', `%${String(typed).replace(/[%_\\]/g, '')}%`).order('created_at', { ascending: false }).limit(200).then(r => r, () => ({ data: [] }));
         for (const r of data || []) {
             if (found.has(r.author_id) || guild.members.cache.has(r.author_id)) continue;
             const score = nameScore(typed, r.author_name);
@@ -5419,27 +5577,52 @@ async function findSimilarMembers(guild, typed, banned = false) {
     if (banned) {
         for (const ban of (await guild.bans.fetch().catch(() => new Map())).values()) pool.set(ban.user.id, { user: ban.user, names: [ban.user.username, ban.user.globalName] });
     } else {
-        const found = await Promise.race([guild.members.search({ query: typed.slice(0, 32), limit: 25 }).catch(() => new Map()), new Promise(resolve => setTimeout(() => resolve(new Map()), 3000))]);
-        for (const m of [...found.values(), ...guild.members.cache.values()]) pool.set(m.id, { user: m.user, names: [m.user.username, m.user.globalName, m.nickname] });
+        const queryName = typed.replace(/^@/, '') || typed;
+        const queries = new Set([queryName.slice(0, 32), queryName.replace(/\s+/g, '_').slice(0, 32), queryName.split(/\s+/)[0].slice(0, 32)]);
+        const found = await Promise.race([
+            Promise.all([...queries].map(query => guild.members.search({ query, limit: 25 }).catch(() => new Map()))),
+            new Promise(resolve => setTimeout(() => resolve([]), 3000))
+        ]);
+        for (const m of [...found.flatMap(results => [...results.values()]), ...guild.members.cache.values()]) {
+            pool.set(m.id, { user: m.user, names: [m.user.username, m.user.globalName, m.nickname] });
+        }
     }
     const scored = [];
     for (const { user, names } of pool.values()) {
         const score = Math.max(...names.map(n => nameScore(typed, n)));
-        if (score >= 0.6) scored.push({ user, score, label: `**${names[2] || names[1] || user.username}** (@${user.username})`, chosen: `**${names[2] || names[1] || user.username}** (@${user.username} / \`${user.id}\`)` });
+        if (score >= 0.6) {
+            const displayName = plainText(names[2] || names[1] || user.username);
+            const username = plainText(user.username);
+            scored.push({ user, score, label: `**${displayName}** (@${username})`, chosen: `**${displayName}** (@${username} / \`${user.id}\`)` });
+        }
     }
     scored.sort((x, y) => y.score - x.score);
     return scored.filter(m => m.score >= scored[0].score - 0.12).slice(0, 5);
 }
 
-async function confirmUser(message, matches, verb = 'using') {
+function userConfirmationPayload(message, matches) {
     const single = matches.length === 1;
-    const row = new ActionRowBuilder().addComponents(single
-        ? [new ButtonBuilder().setCustomId(`suggest_pick:${message.id}:0`).setLabel('yes').setStyle(ButtonStyle.Success), new ButtonBuilder().setCustomId(`suggest_no:${message.id}`).setLabel('no').setStyle(ButtonStyle.Secondary)]
-        : [...matches.map((m, i) => new ButtonBuilder().setCustomId(`suggest_pick:${message.id}:${i}`).setLabel(String(i + 1)).setStyle(ButtonStyle.Primary)), new ButtonBuilder().setCustomId(`suggest_no:${message.id}`).setLabel('none').setStyle(ButtonStyle.Secondary)]);
     const content = single
         ? `did you mean ${matches[0].label}? (Y/N)`
-        : `multiple matches. select **1–${matches.length}** or **n** to cancel.\n${matches.map((m, i) => `${i + 1}. ${m.label} / \`${m.user.id}\``).join('\n')}`;
-    const sent = await message.reply({ content, components: [row], allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+        : `multiple matches. select **1–${matches.length}** or **n** to cancel.\n${matches.map((match, index) => `${index + 1}. ${match.label} / \`${match.user.id}\``).join('\n')}`;
+
+    const picks = matches.map((_, index) => new ButtonBuilder()
+        .setCustomId(`suggest_pick:${message.id}:${index}`)
+        .setLabel(single ? 'Y' : String(index + 1))
+        .setStyle(ButtonStyle.Primary));
+    const cancel = new ButtonBuilder()
+        .setCustomId(`suggest_no:${message.id}`)
+        .setLabel(single ? 'N' : 'Cancel')
+        .setStyle(ButtonStyle.Secondary);
+    const rows = picks.length < 5
+        ? [new ActionRowBuilder().addComponents(...picks, cancel)]
+        : [new ActionRowBuilder().addComponents(picks), new ActionRowBuilder().addComponents(cancel)];
+    return { content, components: rows, allowedMentions: { parse: [], repliedUser: false } };
+}
+
+async function confirmUser(message, matches, verb = 'using') {
+    const single = matches.length === 1;
+    const sent = await message.reply(userConfirmationPayload(message, matches)).catch(() => null);
     if (!sent) return null;
     return new Promise(resolve => {
         let settled = false;
@@ -5448,7 +5631,7 @@ async function confirmUser(message, matches, verb = 'using') {
             settled = true;
             texts.stop('answered');
             buttons.stop('answered');
-            const edit = { content: pick ? `alright. ${verb} ${pick.chosen}.` : 'no action executed.', components: [], allowedMentions: { parse: [] } };
+            const edit = { content: pick ? `alright. ${verb} ${pick.chosen}.` : 'no action executed.', embeds: [], components: [], allowedMentions: { parse: [] } };
             (interaction ? interaction.update(edit) : sent.edit(edit)).catch(() => null);
             resolve(pick ? { ...pick, promptMessage: sent } : null);
         };
@@ -5469,45 +5652,48 @@ async function confirmUser(message, matches, verb = 'using') {
     });
 }
 
-async function pickRule(message, rules, typed) {
-    const picks = rules.slice(0, 9);
-    const buttons = [
-        ...picks.map((r, i) => new ButtonBuilder().setCustomId(`suggest_pick:${message.id}:${i}`).setLabel(String(i + 1)).setStyle(ButtonStyle.Primary)),
-        new ButtonBuilder().setCustomId(`suggest_no:${message.id}`).setLabel('none').setStyle(ButtonStyle.Secondary)
-    ];
-    const rows = [];
-    for (let i = 0; i < buttons.length; i += 5) rows.push(new ActionRowBuilder().addComponents(buttons.slice(i, i + 5)));
-    const content = `\`${typed}\` is a section. which rule did you mean? reply **1** to **${picks.length}**, **n** to cancel, or use the buttons.\n${picks.map((r, i) => `${i + 1}. \`${r.id}\` ${plainText(stripRulePrefix(r.label) || r.label)}`).join('\n')}`;
-    const sent = await message.reply({ content, components: rows, allowedMentions: { parse: [] } }).catch(() => null);
-    if (!sent) return null;
-    return new Promise(resolve => {
-        let settled = false;
-        const finish = (rule, interaction) => {
-            if (settled) return;
-            settled = true;
-            texts.stop('answered');
-            pressed.stop('answered');
-            const edit = { content: rule ? `alright. citing \`${rule.id}\`.` : 'no action executed.', components: [], allowedMentions: { parse: [] } };
-            (interaction ? interaction.update(edit) : sent.edit(edit)).catch(() => null);
-            resolve(rule ? { rule, promptMessage: sent } : null);
-        };
-        const asPick = (text) => {
-            const n = Number(text.trim());
-            return Number.isInteger(n) && n >= 1 && n <= picks.length ? picks[n - 1] : null;
-        };
-        const texts = message.channel.createMessageCollector({ filter: m => m.author.id === message.author.id && (asPick(m.content) || /^(n|no)$/i.test(m.content.trim())), max: 1, time: 60_000 });
-        texts.on('collect', m => finish(asPick(m.content)));
-        const pressed = sent.createMessageComponentCollector({ time: 60_000 });
-        pressed.on('collect', i => {
-            if (i.user.id !== message.author.id) return i.reply({ content: 'only the invoking moderator can respond.', ephemeral: true }).catch(() => null);
-            finish(i.customId.startsWith('suggest_pick') ? picks[Number(i.customId.split(':')[2])] : null, i);
-        });
-        texts.on('end', (_, reason) => { if (reason === 'time') finish(null); });
-    });
+function extractRuleFlag(text) {
+    const flags = [...text.matchAll(/(?:^|\s)--(?:rule|r)(?=\s|$)/gi)];
+    if (!flags.length) return { text, rule: null };
+    if (flags.length > 1) return { error: 'give only one rule with --rule or --r.' };
+    const flag = flags[0];
+    const value = /^\s+(\S+)/.exec(text.slice(flag.index + flag[0].length));
+    if (!value || value[1].startsWith('-')) return { error: 'give a rule ID after --rule or --r.' };
+    const before = text.slice(0, flag.index).trimEnd();
+    const after = text.slice(flag.index + flag[0].length + value[0].length).trimStart();
+    return { rule: value[1], text: [before, after].filter(Boolean).join(' ') };
+}
+
+async function pickPrefixMember(message, command, target) {
+    const banned = command === 'unban';
+    let used = target.name;
+    let matches = used.length <= 64 ? await findSimilarMembers(message.guild, used, banned) : [];
+    if (target.allowTail && used !== target.first && !matches.some(m => m.score === 1)) {
+        const first = await findSimilarMembers(message.guild, target.first, banned);
+        if (first.some(m => m.score === 1) || !matches.length) {
+            used = target.first;
+            matches = first;
+        }
+    }
+    if (!matches.length) return { missing: used };
+    const verb = {
+        ban: 'banning', unban: 'unbanning', kick: 'kicking', softban: 'softbanning',
+        mute: 'muting', unmute: 'unmuting', obliterate: 'obliterating messages from',
+        whois: 'looking up', purge: 'purging messages from', massban: 'selecting'
+    }[command] ?? 'using';
+    const chosen = await confirmUser(message, matches, verb);
+    return chosen && { ...chosen, used };
 }
 
 async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false) {
     argText = argText.replace(/(^|\s)[\u2012-\u2015\u2212]+(?=[a-z])/gi, '$1--');
+    const reasonFlag = name === 'ban' ? /(?:^|\s)--reason(?=\s|$)/i.exec(argText) : null;
+    let explicitReason = null;
+    if (reasonFlag) {
+        explicitReason = argText.slice(reasonFlag.index + reasonFlag[0].length).trim();
+        if (!explicitReason) return { error: 'give a reason after --reason.' };
+        argText = argText.slice(0, reasonFlag.index).trim();
+    }
     const noteCapable = ['ban', 'kick', 'softban', 'mute', 'unmute', 'infraction'].includes(name);
     const mnMatch = noteCapable ? argText.match(/(^|\s)--(?:mn|modnote)(?:\s+([\s\S]*))?$/i) : null;
     const modNote = mnMatch ? (mnMatch[2] || '').trim() || null : null;
@@ -5535,11 +5721,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
     const takeUser = async (i) => {
         const user = await resolvePrefixUser(args[i]);
         if (user) return { user, used: 1 };
-        if (!replyUser && !message.__suggest && args[i] && /^[\p{L}\p{N}_.'-]{2,32}$/u.test(args[i]) && !args[i].startsWith('-') && !parseDuration(args[i])) {
-            const hits = await findSimilarMembers(message.guild, args[i], name === 'unban');
-            if (hits.length) message.__suggest = { index: i, matches: hits };
-            else message.__noMatch = args[i];
-        }
+        if (directUser.test(args[i])) return { user: null, used: 0 };
         return { user: replyUser, used: 0 };
     };
 
@@ -5548,22 +5730,20 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         const durationAllowed = name === 'ban' || name === 'mute';
         if (!user) return fail(`syntax: \`${PREFIX}${name} <user>${durationAllowed ? ' [duration]' : ''}${name === 'ban' ? ' [--urgent]' : ''}${name === 'unmute' || name === 'unban' ? '' : ' [--rule <id>]'}${name === 'unban' ? '' : ' [--silent]'} [reason]${name === 'unban' ? '' : ' [--mn <note>]'}\` (or reply to their message)`);
         values.user = user;
-        let i = used;
-        for (let n = 0; n < 4 && args[i]; n++) {
-            const word = args[i].toLowerCase();
+        const extracted = extractRuleFlag(restAfter(argText, used));
+        if (extracted.error) return fail(extracted.error);
+        if (extracted.rule && (name === 'unban' || name === 'unmute')) return fail(`--rule and --r only apply when issuing a punishment. ${name} takes a reason.`);
+        values.rule = extracted.rule;
+        const tail = extracted.text.split(/\s+/);
+        let i = 0;
+        while (tail[i]) {
+            const word = tail[i].toLowerCase();
             if (name === 'ban' && ['--urgent', '-u', 'urgent'].includes(word)) { values.urgent = true; i++; continue; }
-            if (word === '--rule' && args[i + 1]) { values.rule = args[i + 1]; i += 2; continue; }
-            if (durationAllowed && !values.duration && parseDuration(args[i])) { values.duration = args[i]; i++; continue; }
+            if (durationAllowed && !values.duration && parseDuration(tail[i])) { values.duration = tail[i]; i++; continue; }
             break;
         }
         values.urgent = values.urgent ?? false;
-        let reason = restAfter(argText, i);
-        const ruleLater = !values.rule && name !== 'unban' && name !== 'unmute' ? reason.match(/(^|\s)--rule\s+(\S+)(?=\s|$)/i) : null;
-        if (ruleLater) {
-            values.rule = ruleLater[2];
-            reason = (reason.slice(0, ruleLater.index) + reason.slice(ruleLater.index + ruleLater[0].length)).replace(/\s+/g, ' ').trim();
-        }
-        values.reason = reason || null;
+        values.reason = explicitReason ?? (restAfter(extracted.text, i) || null);
         return { commandName: name, subcommand, values };
     }
 
@@ -5693,6 +5873,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
 
     if (name === 'whois') {
         const { user } = await takeUser(0);
+        if (args.length && !user) return fail('user not found.');
         values.user = user ?? message.author;
         return { commandName: 'whois', subcommand, values };
     }
@@ -5986,8 +6167,16 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         if (subcommand === 'remove') {
             values.id = args[1];
             if (!values.id) return fail(`syntax: \`${PREFIX}rule remove <id>\``);
-        } else if (subcommand !== 'list' && subcommand !== 'add') {
-            return fail(`syntax: \`${PREFIX}rule list\` or \`${PREFIX}rule remove <id>\``);
+        } else if (subcommand === 'list') {
+            if (args[1]?.toLowerCase() === '--has') {
+                values.query = restAfter(argText, 2).trim().replace(/^"([^"]+)"$/, '$1').trim();
+                if (!values.query) return fail(`syntax: \`${PREFIX}rule list --has <word or phrase>\``);
+                if (Buffer.byteLength(values.query) > RULE_SEARCH_MAX_BYTES) return fail('search phrase is too long. use a shorter word or phrase.');
+            } else {
+                values.id = restAfter(argText, 1) || null;
+            }
+        } else if (subcommand !== 'add') {
+            return fail(`syntax: \`${PREFIX}rule list [id]\` or \`${PREFIX}rule remove <id>\``);
         }
         return { commandName: 'rule', subcommand, values };
     }
@@ -6019,23 +6208,22 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         } else if (subcommand === 'add') {
             const { user, used } = await takeUser(1);
             values.user = user;
-            let skip = 1 + used;
-            const allRules = await getServerRules(message.guildId);
-            values.rule = null;
-            let bareRule = null;
-            for (let n = 0; n < 3 && args[skip]; n++) {
-                const word = args[skip].toLowerCase();
-                if (word === '--rule' && args[skip + 1]) { if (bareRule) break; values.rule = args[skip + 1]; skip += 2; continue; }
-                if (!values.rule && (word === 'custom' || allRules.some(r => r.id.toLowerCase() === word) || (/^r\d+(?:[._]\d+)*$/.test(word) && Object.keys(matchRule(allRules, word)).length))) { values.rule = bareRule = args[skip]; skip++; continue; }
-                if (!values.duration && parseDuration(args[skip])) { values.duration = args[skip]; skip++; continue; }
+            const extracted = extractRuleFlag(restAfter(argText, 1 + used));
+            if (extracted.error) return fail(extracted.error);
+            values.rule = extracted.rule;
+            const tail = extracted.text.split(/\s+/);
+            let skip = 0;
+            const allRules = extracted.rule || !tail[0] ? [] : await getServerRules(message.guildId);
+            while (tail[skip]) {
+                const word = tail[skip].toLowerCase();
+                if (!values.rule && (word === 'custom' || matchRule(allRules, word).rule)) {
+                    values.rule = tail[skip++];
+                    continue;
+                }
+                if (!values.duration && parseDuration(tail[skip])) { values.duration = tail[skip++]; continue; }
                 break;
             }
-            let reasonText = restAfter(argText, skip);
-            const ruleLater = !values.rule || bareRule ? reasonText.match(/(^|\s)--rule\s+(\S+)(?=\s|$)/i) : null;
-            if (ruleLater) {
-                values.rule = ruleLater[2];
-                reasonText = [bareRule, reasonText.slice(0, ruleLater.index) + reasonText.slice(ruleLater.index + ruleLater[0].length)].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-            }
+            let reasonText = restAfter(extracted.text, skip);
             if (!values.duration && reasonText) {
                 const words = reasonText.split(/\s+/);
                 if (parseDuration(words.at(-1))) { values.duration = words.pop(); reasonText = words.join(' '); }
@@ -6163,9 +6351,9 @@ async function getServerRules(guildId) {
     return rules;
 }
 
-async function handlePrefixMessage(message) {
+async function handlePrefixMessage(message, relayPrefix) {
     try {
-        await actionScope.run({ acted: false }, () => runPrefixMessage(message));
+        await actionScope.run({ acted: false }, () => runPrefixMessage(message, relayPrefix));
     } catch (err) {
         console.error('prefix command error:', err);
         const perms = message.member?.permissions;
@@ -6175,16 +6363,16 @@ async function handlePrefixMessage(message) {
         const prefix = prefixCache.get(message.guildId) ?? defaultPrefix();
         if (staff && message.content?.startsWith(prefix)) {
             message.reply({
-                content: `that command hit an error (${clip(String(err.message || err), 150)}), so it may not have finished. check the log channel before running it again.`,
+                content: `command failed. check logs.`,
                 allowedMentions: { parse: [], repliedUser: false }
             }).catch(() => null);
         }
     }
 }
 
-async function runPrefixMessage(message) {
+async function runPrefixMessage(message, relayPrefix) {
     if (!message.guild || message.author.bot) return;
-    const PREFIX = await getPrefix(message.guildId);
+    const PREFIX = relayPrefix ?? await getPrefix(message.guildId);
     if (!message.content.startsWith(PREFIX)) return;
     if (!message.member) message.member = await message.guild.members.fetch(message.author.id).catch(() => null);
     if (!message.member) return;
@@ -6209,6 +6397,7 @@ async function runPrefixMessage(message) {
     ]);
     const corrections = [];
     let command = COMMAND_WORDS[name];
+    if (relayPrefix && (!Object.hasOwn(COMMAND_WORDS, name) || command === 'sendmessage')) return;
     const expand = (aliasName) => {
         const expanded = expandAlias(aliases.get(aliasName), argText);
         const [first, ...tail] = expanded.split(/\s+/);
@@ -6237,8 +6426,16 @@ async function runPrefixMessage(message) {
     const lacking = missingCommandPerm(perms, command);
     if (lacking) return reply(`missing permission: **${lacking}** for \`${PREFIX}${command}\`.`);
     message.__corrections = corrections;
-    const noteFor = (fixes) => `*corrected ${fixes.map(([from, to]) => `\`${from}\` → \`${to}\``).join(', ')}*`;
+    const noteFor = (fixes) => `corrected ${fixes.map(([from, to]) => `\`${from}\` → \`${to}\``).join(', ')}`;
     if (corrections.length) message.__correctionNote = noteFor(corrections);
+
+    if (command === 'forward') {
+        const source = parseForward(message, argText, PREFIX);
+        if (source.error) return reply(source.error);
+        const interaction = createPrefixInteraction(message, command, null, {});
+        await handleForward(interaction, source);
+        return interaction.cleanup();
+    }
 
     if (command === 'help') {
         if (!isMod) return;
@@ -6264,24 +6461,20 @@ async function runPrefixMessage(message) {
             argText = argText.replace(/(^|\s)(--silent|-s)(?=\s|$)/gi, '$1').trim();
             rest = argText ? argText.split(/\s+/) : [];
         }
-        const first = rest[0];
-        if (!first) return reply(`syntax: \`${PREFIX}cite <rule id> [--silent] [--mn <note>]\` or \`${PREFIX}cite custom <reason> [--silent] [--mn <note>]\``);
+        const extracted = extractRuleFlag(argText);
+        if (extracted.error) return reply(extracted.error);
+        const first = extracted.rule ?? rest[0];
+        if (!first) return reply(`syntax: \`${PREFIX}cite <rule id>\` or \`${PREFIX}cite custom <reason>\``);
 
         let text, ruleId;
         if (first.toLowerCase() === 'custom') {
-            text = restAfter(argText, 1);
+            text = extracted.rule ? extracted.text : restAfter(argText, 1);
             ruleId = 'custom';
-            if (!text) return reply(`syntax: \`${PREFIX}cite custom <reason> [--silent] [--mn <note>]\``);
+            if (!text) return reply(`syntax: \`${PREFIX}cite custom <reason>\``);
         } else {
-            let { rule, section } = matchRule(await getServerRules(message.guildId), first);
-            if (section) {
-                const picked = await pickRule(message, section, first);
-                if (!picked) return;
-                rule = picked.rule;
-                message.__promptMessage = picked.promptMessage;
-            }
-            if (!rule) return reply(`rule \`${first}\` not found. try \`/rule list\`.`);
-            text = rule.text;
+            const { rule } = matchRule(await getServerRules(message.guildId), first);
+            if (!rule) return reply(`rule \`${plainText(clip(first, 80))}\` not found. try \`/rule list\`.`);
+            text = rule.text || rule.desc;
             ruleId = rule.id;
         }
 
@@ -6295,21 +6488,35 @@ async function runPrefixMessage(message) {
     if (command === 'purge') {
         if (!isMod) return;
 
+        const keywordFlag = /(?:^|\s)--(?:has|keyword)(?=\s|$)/i.exec(argText);
+        if (keywordFlag) {
+            const [countText, ...flags] = argText.slice(0, keywordFlag.index).trim().split(/\s+/);
+            const exact = flags.length === 1 && flags[0].toLowerCase() === '--exact';
+            const keyword = argText.slice(keywordFlag.index + keywordFlag[0].length).trim();
+            const count = Number(countText);
+            if ((flags.length && !exact) || !/^\d+$/.test(countText) || count < 1 || count > 1000 || !keyword || keyword.length > 200) {
+                return reply(`syntax: \`${PREFIX}purge <count> [--exact] --has <word or phrase>\` (count 1–1000, keyword 1–200 characters)`);
+            }
+            const interaction = createPrefixInteraction(message, 'purge', null, {});
+            await runCountPurge(interaction, { count, keyword, exact, beforeId: message.id });
+            return interaction.cleanup();
+        }
+
+        if (rest.some(token => token.toLowerCase() === '--exact')) return reply('exact matching requires --has or --keyword.');
         const count = Number.parseInt(rest[0], 10);
         if (Number.isInteger(count)) {
             if (count < 1 || count > 1000) return reply('pick a count between 1 and 1000.');
             const filterUsers = [];
-            for (const token of rest.slice(1, 11)) {
-                let u = await resolvePrefixUser(token);
-                if (!u && /^[\p{L}\p{N}_.'-]{2,32}$/u.test(token) && !token.startsWith('-')) {
-                    const hits = await findSimilarMembers(message.guild, token);
-                    if (hits.length) {
-                        const chosen = await confirmUser(message, hits, 'purging messages from');
-                        if (!chosen) return;
-                        u = chosen.user;
-                    }
-                }
-                if (!u) return reply(`syntax: \`${PREFIX}purge <count> [user ...]\` (up to 10 users: mentions, ids or names)`);
+            let tail = restAfter(argText, 1);
+            while (tail) {
+                if (filterUsers.length >= 10) return reply('pick up to 10 users.');
+                const target = readTarget(tail);
+                if (target.error) return reply(target.error);
+                tail = target.tail;
+                const chosen = directUser.test(target.name) ? { user: await resolvePrefixUser(target.name) } : await pickPrefixMember(message, command, target);
+                if (!chosen) return;
+                const u = chosen.user;
+                if (!u) return reply('user not found. quote multi-word names.');
                 if (!filterUsers.some(f => f.id === u.id)) filterUsers.push(u);
             }
 
@@ -6332,16 +6539,21 @@ async function runPrefixMessage(message) {
 
     if (command === 'massban') {
         const targets = [];
-        let used = 0;
-        for (const token of rest) {
-            const u = await resolvePrefixUser(token);
-            if (!u) break;
-            used++;
+        let tail = argText;
+        while (tail) {
+            const target = readTarget(tail);
+            if (target.error) return reply(target.error);
+            const direct = directUser.test(target.name);
+            if (!direct && !target.quoted && (target.name.startsWith('-') || parseDuration(target.name) || (targets.length >= 2 && !/(?:^|\s)--reason(?:\s|$)/i.test(tail)))) break;
+            if (targets.length >= MASSBAN_MAX) return reply(`up to ${MASSBAN_MAX} users at a time.`);
+            const chosen = direct ? { user: await resolvePrefixUser(target.name) } : await pickPrefixMember(message, command, target);
+            if (!chosen) return;
+            const u = chosen.user;
+            if (!u) return reply('user not found. quote multi-word names.');
+            tail = target.tail;
             if (!targets.some(t => t.id === u.id)) targets.push(u);
         }
-        if (targets.length < 2) return reply(`syntax: \`${PREFIX}massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]\` (2 to ${MASSBAN_MAX} users, as mentions or ids)`);
-        if (targets.length > MASSBAN_MAX) return reply(`up to ${MASSBAN_MAX} users at a time.`);
-        const tail = restAfter(argText, used);
+        if (targets.length < 2) return reply(`syntax: \`${PREFIX}massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]\` (2 to ${MASSBAN_MAX} users, quote names after the second user)`);
         const parsedBan = await parsePrefixCommand(message, 'ban', `${targets[0].id} ${tail}`.trim(), PREFIX, settings.correct);
         if (!parsedBan || parsedBan.error) return reply(parsedBan?.error ?? 'invalid syntax.');
         const { values } = parsedBan;
@@ -6373,7 +6585,7 @@ async function runPrefixMessage(message) {
             sub.reply = async (p) => { keep(p); sub.done = true; };
             sub.editReply = async (p) => { keep(p); sub.done = true; };
             sub.followUp = async () => null;
-            await handleInteraction(sub).catch(err => { last = `failed: ${err.message}`; });
+            await handleInteraction(sub).catch(err => { last = 'ban failed.'; });
             const text = String(last ?? 'no answer.').split('\n')[0];
             lines.push(/^banned \*\*/.test(text) ? text : `**${plainText(target.username)}**: ${text}`);
         }
@@ -6384,27 +6596,28 @@ async function runPrefixMessage(message) {
         return done.cleanup();
     }
 
-    let parsed = await parsePrefixCommand(message, command, argText, PREFIX, settings.correct);
-    if (!parsed) return;
-    if (parsed.error && message.__suggest) {
-        const hint = message.__suggest;
-        message.__suggest = null;
-        const chosen = await confirmUser(message, hint.matches, { ban: 'banning', unban: 'unbanning', kick: 'kicking', softban: 'softbanning', mute: 'muting', unmute: 'unmuting', obliterate: 'obliterating messages from' }[command] ?? 'using');
+    const target = prefixTarget(command, argText, {
+        subs: INFRACTION_SUBS, duration: parseDuration, replying: !!message.reference?.messageId,
+        isChannel: token => resolvePrefixChannel(message.guild, token)
+    });
+    if (target?.error) return reply(target.error);
+    if (target?.text) argText = target.text;
+    if (target?.name) {
+        const chosen = await pickPrefixMember(message, command, target);
         if (!chosen) return;
+        if (chosen.missing) {
+            const typed = clip(chosen.missing, 32);
+            const usage = `\`${PREFIX}${command} <id>${['ban', 'unban'].includes(command) ? ' [reason]' : ''}\``;
+            const gone = await findDepartedUsers(message.guild, typed).catch(() => []);
+            if (!gone.length) return reply(`no member named \`${typed}\`. if they left the server, use their user ID instead: ${usage}.`);
+            const lines = gone.map(u => `\`-\` @${plainText(u.name ?? 'unknown')} \`${u.id}\` / ${u.left ? 'left' : 'last seen'} <t:${unix(u.at)}:R>`);
+            return reply(`no member named \`${typed}\`. former members:\n${lines.join('\n')}\nuse their ID: ${usage}.`);
+        }
         message.__promptMessage = chosen.promptMessage;
-        const words = argText.trim().split(/\s+/);
-        words[hint.index] = chosen.user.id;
-        parsed = await parsePrefixCommand(message, command, words.join(' '), PREFIX, settings.correct);
-        if (!parsed) return;
+        argText = target.replace(chosen.user.id, chosen.used);
     }
-    if (parsed.error && message.__noMatch) {
-        const typed = clip(message.__noMatch, 32);
-        const usage = `\`${PREFIX}${command} <id>${['ban', 'unban'].includes(command) ? ' [reason]' : ''}\``;
-        const gone = await findDepartedUsers(message.guild, message.__noMatch).catch(() => []);
-        if (!gone.length) return reply(`no member named \`${typed}\`. if they left the server, use their user ID instead: ${usage}.`);
-        const lines = gone.map(u => `\`-\` @${plainText(u.name ?? 'unknown')} \`${u.id}\` / ${u.left ? 'left' : 'last seen'} <t:${unix(u.at)}:R>`);
-        return reply(`no member named \`${typed}\`. former members:\n${lines.join('\n')}\nuse their ID: ${usage}.`);
-    }
+    const parsed = await parsePrefixCommand(message, command, argText, PREFIX, !relayPrefix && settings.correct);
+    if (!parsed) return;
     if (parsed.error) return reply(parsed.error);
 
     const fixes = (message.__corrections || []).filter((f, i, all) => all.findIndex(g => g[0] === f[0] && g[1] === f[1]) === i);
@@ -6443,7 +6656,7 @@ async function fetchAuditSince(guild, since, budget) {
         budget.left--;
         let logs;
         try { logs = await guild.fetchAuditLogs({ limit: 100, before }); }
-        catch (err) { return { entries: out, error: err.message }; }
+        catch (err) { return { entries: out, error: 'request failed' }; }
         const list = [...logs.entries.values()];
         if (!list.length) break;
         out.push(...list.filter(e => e.createdTimestamp > since));
@@ -6486,9 +6699,9 @@ function describeAuditEntry(entry) {
 const logOffline = (guild, payload) => sendLog(guild, { ...payload, title: `${payload.title} (while offline)` });
 
 async function recordOfflineBan(guild, entry) {
-    if (!supabase || !entry.target?.id) return false;
+    if (!database || !entry.target?.id) return false;
     const around = 5 * 60 * 1000;
-    const { data } = await supabase.from('infractions').select('id, created_at').eq('guild_id', guild.id).eq('target_user_id', entry.target.id).eq('action_type', 'ban').limit(20);
+    const { data } = await database.from('infractions').select('id, created_at').eq('guild_id', guild.id).eq('target_user_id', entry.target.id).eq('action_type', 'ban').limit(20);
     if ((data || []).some(r => Math.abs(new Date(r.created_at).getTime() - entry.createdTimestamp) < around)) return false;
     const moderatorId = entry.executor?.id || client.user.id;
     const infraction = await createInfraction({ guild_id: guild.id, target_user_id: entry.target.id, moderator_id: moderatorId, rule_id: null, rule_text_snapshot: entry.reason || 'banned (no reason given)', action_type: 'ban' });
@@ -6497,17 +6710,11 @@ async function recordOfflineBan(guild, entry) {
 }
 
 async function loadRecentCacheRows(guildId) {
-    if (!supabase) return [];
-    const rows = new Map();
-    let cursor = new Date(Date.now() - CATCHUP_MESSAGE_WINDOW_MS).toISOString();
-    for (let page = 0; page < 30; page++) {
-        const { data, error } = await supabase.from('message_cache').select('*').eq('guild_id', guildId).gt('created_at', cursor).order('created_at', { ascending: true }).limit(1000);
-        if (error || !data?.length) break;
-        data.forEach(r => rows.set(r.message_id, r));
-        if (data.length < 1000) break;
-        cursor = data.at(-1).created_at;
-    }
-    return [...rows.values()];
+    const cursor = new Date(Date.now() - CATCHUP_MESSAGE_WINDOW_MS).toISOString();
+    const { data, error } = await database.from('message_cache').select('*').eq('guild_id', guildId)
+        .gt('created_at', cursor).order('created_at', { ascending: false }).limit(30000);
+    if (error) throw error;
+    return data;
 }
 
 async function fetchChannelHistory(channel, oldestMs, budget, maxPages = 10) {
@@ -6652,7 +6859,7 @@ async function catchUpGuild(guild, since, now) {
     }
 
     let messages = { deleted: [], edited: [], backfilled: 0, unverifiable: 0, channels: 0 };
-    if (supabase) {
+    if (database) {
         messages = await catchUpMessages(guild, since, budget);
         await logOfflineMessages(guild, messages);
         if (budget.left <= 0) notes.push(`stopped after ${CATCHUP_MAX_REQUESTS} requests; some channels were not checked (raise CATCHUP_MAX_REQUESTS to scan more)`);
@@ -6681,8 +6888,11 @@ async function catchUpGuild(guild, since, now) {
 
 async function runCatchUp() {
     const now = Date.now();
+    const migration = database.needsBaseline();
     try {
-        if (CATCHUP_ENABLED) {
+        if (migration) {
+            console.log('SQLite migration: skipping historical replay; establishing live baseline');
+        } else if (CATCHUP_ENABLED) {
             const since = await loadLastSeen().catch(() => lastSeenLocal);
             if (since && now - since >= CATCHUP_MIN_GAP_MS) {
                 for (const guild of client.guilds.cache.values()) {
@@ -6692,8 +6902,9 @@ async function runCatchUp() {
         }
     } finally {
         heartbeatEnabled = true;
-        await saveLastSeen(Date.now()).catch(err => console.error('could not save last seen:', err.message));
-        await saveSnapshots().catch(err => console.error('could not save snapshots:', err.message));
+        await saveLastSeen(Date.now());
+        await saveSnapshots();
+        if (migration) database.finishBaseline();
     }
 }
 
@@ -6709,13 +6920,13 @@ client.on(Events.MessageDelete, safe(async (message) => {
     if (message.author && urgentActive(message.guildId, message.author.id)) return forget();
     if (!(await messageLogsOn(message.guildId))) return;
 
-    const stored = (!message.author || message.partial || message.content == null) ? await lookupCachedMessage(message.guildId, message.id).catch(() => null) : null;
-    const author = message.author ?? (stored ? { id: stored.author_id, username: stored.author_name } : null);
+    const stored = (!message.author || message.partial || message.content == null) ? (await lookupLogHistory(message.guildId, [message.id])).get(message.id) : null;
+    const author = message.author ?? logAuthor(stored);
     if (author && urgentActive(message.guildId, author.id)) return forget();
     const forward = forwardOf(message);
     const content = (message.content == null && !forward) ? stored?.content : messageText(message);
     const live = messageFiles(message);
-    const files = live ? Array.from(live.values()).map(describeAttachmentLink).join('\n') : (stored?.attachments || []).map(a => describeFile(a.name, a.type, a.size)).join('\n');
+    const files = live?.size ? Array.from(live.values()).map(describeAttachmentLink).join('\n') : (stored?.attachments || []).map(a => describeFile(a.name, a.type, a.size)).join('\n');
     const source = forward && message.reference?.messageId ? `https://discord.com/channels/${message.reference.guildId ?? '@me'}/${message.reference.channelId}/${message.reference.messageId}` : '';
 
     const pictures = await downloadAttachments(live);
@@ -6723,7 +6934,7 @@ client.on(Events.MessageDelete, safe(async (message) => {
 
     const deleter = author ? await findMessageDeleter(message.guild, author.id, message.channelId) : { kind: 'no-author' };
     const deletedBy = deleter.kind === 'mod' ? who(deleter.executor)
-        : deleter.kind === 'self' ? `<@${author.id}> / self-delete`
+        : deleter.kind === 'unmatched' ? 'unknown / no matching audit entry'
         : deleter.kind === 'no-author' ? 'unknown / not cached'
         : 'unknown / audit log unreadable';
     await sendLog(message.guild, {
@@ -6736,7 +6947,7 @@ client.on(Events.MessageDelete, safe(async (message) => {
             { name: 'author', value: author ? who(author) : 'unknown (not cached)', inline: true },
             { name: 'channel', value: `<#${message.channelId}>`, inline: true },
             { name: 'deleted by', value: deletedBy, inline: true },
-            { name: 'content', value: clip(content, 2800) || (message.partial && !stored ? '*(not cached)*' : '*(no text)*'), code: !!content, paint: paintRed },
+            { name: 'content', value: clip(content, 2800) || (content == null ? '*(not cached)*' : '*(no text)*'), code: !!content, paint: paintRed },
             linksField(content),
             { name: 'attachments', value: files },
             { name: 'forwarded from', value: source },
@@ -6755,7 +6966,7 @@ client.on(Events.MessageBulkDelete, safe(async (messages, channel) => {
     if (!(await messageLogsOn(channel.guild.id))) return;
 
     const uncached = [...unsuppressed.values()].filter(m => !m.author || m.content == null).map(m => m.id);
-    const stored = uncached.length ? await lookupCachedMessages(channel.guild.id, uncached).catch(() => new Map()) : new Map();
+    const stored = uncached.length ? await lookupLogHistory(channel.guild.id, uncached) : new Map();
     const lines = [...unsuppressed.values()]
         .sort((a, b) => (a.createdTimestamp ?? Number.MAX_SAFE_INTEGER) - (b.createdTimestamp ?? Number.MAX_SAFE_INTEGER))
         .map(m => {
@@ -6781,8 +6992,8 @@ client.on(Events.MessageUpdate, safe(async (oldMessage, newMessage) => {
     if (oldMessage.content === newMessage.content) return;
     if (!(await messageLogsOn(newMessage.guildId))) return;
 
-    const stored = (oldMessage.content == null || !newMessage.author) ? await lookupCachedMessage(newMessage.guildId, newMessage.id).catch(() => null) : null;
-    const author = newMessage.author ?? (stored ? { id: stored.author_id, username: stored.author_name } : null);
+    const stored = (oldMessage.content == null || !newMessage.author) ? (await lookupLogHistory(newMessage.guildId, [newMessage.id])).get(newMessage.id) : null;
+    const author = newMessage.author ?? logAuthor(stored);
     const before = oldMessage.content ?? stored?.content;
     if (!newMessage.partial) cacheMessage(newMessage);
 
@@ -6803,12 +7014,12 @@ client.on(Events.MessageUpdate, safe(async (oldMessage, newMessage) => {
 }));
 
 client.on(Events.GuildDelete, safe(async (guild) => {
-    if (supabase && guild.available !== false) await markGuildRemoved(guild.id);
+    if (database && guild.available !== false) await markGuildRemoved(guild.id);
 }));
 
 client.on(Events.GuildCreate, safe(async (guild) => {
     client.rest.put(Routes.applicationGuildCommands(client.user.id, guild.id), { body: [guildModmail()] }).catch(err => console.error('guild command registration error:', err.message));
-    if (supabase) await clearGuildRemoved(guild.id);
+    if (database) await clearGuildRemoved(guild.id);
 }));
 
 client.on(Events.GuildMemberAdd, safe(async (member) => {
@@ -6952,7 +7163,7 @@ async function watchdogAct({ guild, user, member, action, duration, reason, chan
             botBans.add(key);
             if (action === 'softban') botUnbans.add(key);
             done = await guild.members.ban(user, { deleteMessageSeconds: 86400, reason }).then(() => true).catch(() => false);
-            if (done && action === 'softban') await guild.members.unban(user, 'watchdog softban: lifting straight away').catch(() => null);
+            if (done && action === 'softban') await guild.members.unban(user, 'watchdog softban lift').catch(() => null);
         }
         setTimeout(() => { botKicks.delete(key); botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
     }
@@ -7079,7 +7290,7 @@ async function checkHoneypot(message) {
         botBans.add(key);
         if (action === 'softban') botUnbans.add(key);
         done = await guild.members.ban(author, { deleteMessageSeconds: 86400, reason }).then(() => true).catch(() => false);
-        if (done && action === 'softban') await guild.members.unban(author, 'honeypot softban: lifting straight away').catch(() => null);
+        if (done && action === 'softban') await guild.members.unban(author, 'honeypot softban lift').catch(() => null);
         setTimeout(() => { botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
     }
     const infraction = done ? await createInfraction({ guild_id: guild.id, target_user_id: author.id, moderator_id: client.user.id, rule_id: null, rule_text_snapshot: 'triggered the honeypot', action_type: action, ...(action === 'mute' ? durationColumns(mute) : {}) }) : null;
@@ -7132,15 +7343,13 @@ const appealStore = {
     }
 };
 
-const appealButton = (guildId, kind, caseNumber) => new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`appeal:${guildId}:${kind}:${caseNumber || 0}`).setLabel('Appeal').setStyle(ButtonStyle.Secondary));
-
 async function appealTarget(guildId, userId, kind, caseNumber) {
-    if (!supabase) return null;
+    if (!database) return null;
     if (caseNumber) {
         const row = await getInfraction(guildId, caseNumber);
         return row && row.target_user_id === userId ? row : null;
     }
-    const { data } = await supabase.from('infractions').select('*').eq('guild_id', guildId).eq('target_user_id', userId).in('action_type', APPEAL_KINDS[kind].types).order('created_at', { ascending: false }).limit(1);
+    const { data } = await database.from('infractions').select('*').eq('guild_id', guildId).eq('target_user_id', userId).in('action_type', APPEAL_KINDS[kind].types).order('created_at', { ascending: false }).limit(1);
     return data?.[0] ?? null;
 }
 
@@ -7168,9 +7377,9 @@ async function handleAppealStart(interaction) {
     const caseNumber = Number(caseTag) || 0;
     const say = (content, extra = {}) => (interaction.replied || interaction.deferred ? interaction.followUp({ content, ...extra }) : interaction.reply({ content, ...extra })).catch(() => null);
     const guild = client.guilds.cache.get(guildId);
-    if (!guild) return say('okite is not in that server any more, so the appeal cannot be sent.');
+    if (!guild) return say('no longer in that server; appeal not sent');
     const { appeals } = await getExtras(guildId);
-    if (!appeals.enabled || !appeals.channelId) return say(`${plainText(guild.name)} is not taking appeals right now.`);
+    if (!appeals.enabled || !appeals.channelId) return say(`${plainText(guild.name)}: appeals closed`);
     const userId = interaction.user.id;
     if (appeals.blocked.includes(userId)) return say(`you can no longer appeal in ${plainText(guild.name)}.`);
     const questions = questionsFor(appeals, kind);
@@ -7245,12 +7454,17 @@ function renderAppeal({ record, user, target, decision }) {
         target ? `> infraction: \`#${target.case_number}\` / ${APPEAL_KINDS[kind].did} <t:${Math.floor(new Date(target.created_at).getTime() / 1000)}:R>${target.status === 'voided' ? ' / voided' : ''}` : '> infraction: none on record',
         ...(reason ? [`> reason: ${clip(String(reason).replace(/\s+/g, ' '), 300)}`] : [])
     ].join('\n');
-    const container = containerHeader(new ContainerBuilder(), `${kind === 'warn' ? 'warning' : kind} appeal\n${facts}`, user?.displayAvatarURL?.() || okiteIcon());
+    const header = `${kind === 'warn' ? 'warning' : kind} appeal\n${facts}`;
+    const container = containerHeader(new ContainerBuilder(), header, user?.displayAvatarURL?.() || okiteIcon());
     const body = record.answers.map(a => `\`-\` ${a.question}\n${quoteBlock(clip(a.answer || '(no answer)', 900))}`).join('\n');
-    if (body) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(body, 3000)));
     const when = Math.floor(new Date(record.createdAt ?? Date.now()).getTime() / 1000);
     const footnote = decision ? ` / ${decision}` : lapsed ? ` / ${record.lapseNote || 'the punishment ended'} <t:${unix(record.lapsedAt ?? Date.now())}:R>` : '';
-    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# sent <t:${when}:R>${footnote}`));
+    const footer = `-# sent <t:${when}:R>${footnote}`;
+    const reply = decision ? record.decisionNote?.trim() || '' : '';
+    const budget = MESSAGE_TEXT_BUDGET - header.length - footer.length - reply.length;
+    if (body) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(body, Math.min(3000, budget))));
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(footer));
+    if (reply) container.addTextDisplayComponents(textBlock(reply));
     const components = [container];
     if (lapsed) {
         components.push(new ActionRowBuilder().addComponents(
@@ -7282,7 +7496,7 @@ async function handleAppealDecision(interaction) {
         const settled = !open && interaction.message ? await interaction.update(await settledAppeal(interaction.guild, record)).then(() => true).catch(() => false) : false;
         const said = record.status === 'lapsed' ? 'the punishment already ended, so the card was updated. pick again.' : `that appeal was already ${record.status}.`;
         if (settled) return interaction.followUp({ content: said, ephemeral: true }).catch(() => null);
-        return interaction.reply({ content: !open ? said : 'another mod is deciding that appeal right now.', ephemeral: true });
+        return interaction.reply({ content: !open ? said : 'appeal already being handled', ephemeral: true });
     }
     if (step === 'appealdecide' && !['accept', 'void', 'ok'].includes(verdict)) {
         const input = new TextInputBuilder().setCustomId('note').setLabel('Note to the user (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500);
@@ -7303,14 +7517,14 @@ async function closeLapsedAppeal(interaction, record, verdict) {
     const guild = interaction.guild;
     const kind = APPEAL_KINDS[record.kind] ? record.kind : 'ban';
     const voiding = verdict === 'void';
-    if (voiding && supabase && record.caseNumber) {
-        await supabase.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: 'appeal accepted after the punishment ended' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
+    if (voiding && database && record.caseNumber) {
+        await database.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: 'appeal accepted after the punishment ended' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
     }
     const status = voiding ? 'cleared' : 'closed';
     await appealStore.update(record._id, { status, decidedBy: interaction.user.id, decidedAt: new Date() });
     const [user, target] = await Promise.all([
         client.users.fetch(record.userId).catch(() => null),
-        supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
+        database && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
     ]);
     let dmSent = false;
     if (voiding && user) {
@@ -7335,7 +7549,7 @@ async function reviewAppealCase(interaction) {
     const perms = interaction.memberPermissions;
     if (!(perms?.has(PermissionFlagsBits.BanMembers) || perms?.has(PermissionFlagsBits.Administrator))) return interaction.reply({ content: 'missing permission: **Ban Members**', ephemeral: true });
     const record = await appealStore.get(interaction.customId.split(':')[1]);
-    if (!record?.caseNumber || record.guildId !== interaction.guildId || !supabase) return interaction.reply({ content: 'there is no infraction to show for that appeal.', ephemeral: true });
+    if (!record?.caseNumber || record.guildId !== interaction.guildId || !database) return interaction.reply({ content: 'there is no infraction to show for that appeal.', ephemeral: true });
     await interaction.deferReply({ ephemeral: true });
     const row = await getInfraction(interaction.guildId, record.caseNumber);
     return interaction.editReply(row ? await renderInfractionCard({ guild: interaction.guild, row }) : `infraction #${record.caseNumber} not found.`);
@@ -7349,7 +7563,7 @@ async function punishmentEnded(guild, record) {
     const member = await guild.members.fetch(record.userId).catch(err => (err.code === 10007 ? null : undefined));
     if (member === undefined) return null;
     if (member && member.communicationDisabledUntilTimestamp > Date.now()) return null;
-    if (!member && supabase && record.caseNumber) {
+    if (!member && database && record.caseNumber) {
         const row = await getInfraction(guild.id, record.caseNumber);
         if (!row?.expires_at || new Date(row.expires_at).getTime() > Date.now()) return null;
     }
@@ -7364,7 +7578,7 @@ async function sweepLapsedAppeals() {
         if (!note) continue;
         const [user, target, channel] = await Promise.all([
             client.users.fetch(record.userId).catch(() => null),
-            supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null,
+            database && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null,
             guild.channels.fetch(record.channelId).catch(() => null)
         ]);
         const ended = target?.expires_at && new Date(target.expires_at).getTime() <= Date.now() ? new Date(target.expires_at) : new Date();
@@ -7378,11 +7592,11 @@ setInterval(() => sweepLapsedAppeals().catch(err => console.error('lapsed appeal
 async function settledAppeal(guild, record) {
     const [user, target] = await Promise.all([
         client.users.fetch(record.userId).catch(() => null),
-        supabase && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
+        database && record.caseNumber ? getInfraction(guild.id, record.caseNumber) : null
     ]);
     if (record.status === 'lapsed') return renderAppeal({ record, user, target, decision: null });
     const by = record.decidedBy ? (await client.users.fetch(record.decidedBy).catch(() => null))?.username ?? record.decidedBy : null;
-    const decision = `${record.status}${by ? ` by ${by}` : ''}${record.decisionNote ? ` / note: ${clip(record.decisionNote, 200)}` : ''}`;
+    const decision = `${record.status}${by ? ` by ${by}` : ''}`;
     return renderAppeal({ record, user, target, decision });
 }
 
@@ -7407,8 +7621,8 @@ async function decideAppeal(interaction, record, step, verdict) {
             if (member?.communicationDisabledUntilTimestamp > Date.now()) await member.timeout(null, `appeal accepted by ${interaction.user.username}`).catch(() => null);
             await endPunishments(guild.id, record.userId, 'mute');
         }
-        if (supabase && record.caseNumber) {
-            await supabase.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: 'appeal accepted' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
+        if (database && record.caseNumber) {
+            await database.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: 'appeal accepted' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
         }
     }
     if (blocking) {
@@ -7417,15 +7631,15 @@ async function decideAppeal(interaction, record, step, verdict) {
     }
     const status = accepting ? 'accepted' : 'denied';
     await appealStore.update(record._id, { status, decidedBy: interaction.user.id, decidedAt: new Date(), decisionNote: note || null });
-    const target = supabase && record.caseNumber ? await getInfraction(guild.id, record.caseNumber) : null;
+    const target = database && record.caseNumber ? await getInfraction(guild.id, record.caseNumber) : null;
     const server = `**${plainText(guild.name)}**`;
     const dmText = accepting
         ? `Your appeal to ${server} was accepted.\n${APPEAL_KINDS[kind].lifted}`
         : [`Your appeal to ${server} was denied.`, ...(note ? ['Note from the mods:', quoteBlock(note), ''] : []), blocking ? 'You can no longer appeal in this server.' : 'You can appeal again in 7 days.'].join('\n');
     const container = containerHeader(new ContainerBuilder(), dmText, guild.iconURL?.({ extension: 'png', size: 256 }) ?? okiteIcon());
     const dmSent = user ? await user.send({ flags: V2_FLAG, components: [container], allowedMentions: { parse: [] } }).then(() => true).catch(() => false) : false;
-    const decision = `${blocking ? 'denied and blocked' : status} by ${interaction.user.username}${dmSent ? '' : ' / DM failed'}${note ? ` / note: ${clip(note, 200)}` : ''}`;
-    await interaction.editReply(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(err => console.error('appeal update error:', err.message));
+    const decision = `${blocking ? 'denied and blocked' : status} by ${interaction.user.username}${dmSent ? '' : ' / DM failed'}`;
+    await interaction.editReply(renderAppeal({ record: { ...record, status, decisionNote: note }, user, target, decision })).catch(err => console.error('appeal update error:', err.message));
     logInBackground(guild, {
         title: `${kind === 'warn' ? 'warning' : kind} appeal ${blocking ? 'denied and blocked' : status}${record.caseNumber ? ` / infraction #${record.caseNumber}` : ''}`,
         kind: 'moderation',
@@ -7680,8 +7894,8 @@ function componentText(components = []) {
 }
 
 async function userRecord(guild, userId) {
-    const rows = supabase
-        ? (await supabase.from('infractions').select('*').eq('guild_id', guild.id).eq('target_user_id', userId).order('created_at', { ascending: false }).limit(200)).data || []
+    const rows = database
+        ? (await database.from('infractions').select('*').eq('guild_id', guild.id).eq('target_user_id', userId).order('created_at', { ascending: false }).limit(200)).data || []
         : [];
     const counted = rows.filter(r => r.status !== 'voided');
     const counts = {};
@@ -7884,7 +8098,7 @@ async function userWrites(ticket, message) {
         const guildName = plainText(client.guilds.cache.get(current.guildId)?.name ?? 'the server');
         if (!thread) {
             await dropDeadTicket(current);
-            await message.reply(`your ticket with ${guildName} was removed on their side. send a message to open a new one.`).catch(() => null);
+            await message.reply(`ticket with ${guildName} removed; send a message to reopen`).catch(() => null);
             return false;
         }
         const files = fileList(message.attachments);
@@ -8146,7 +8360,7 @@ async function startMemberTicket(interaction, guildId) {
     const settings = (await getExtras(guild.id)).modmail;
     const member = await guild.members.fetch(interaction.user.id).catch(() => null);
     if (!settings.enabled || !settings.channelId || settings.blocked.includes(interaction.user.id) || !member) {
-        return interaction.update(cardPayload(`${plainText(guild.name)} is not taking tickets from you right now.`));
+        return interaction.update(cardPayload(`${plainText(guild.name)}: tickets unavailable`));
     }
     await interaction.update(cardPayload('opening…'));
     const opened = await openTicket(guild, interaction.user, interaction.user.id);
@@ -8190,7 +8404,7 @@ async function handleModmailComponent(interaction) {
         if (step === 'mmcloseask') return interaction.update(closePrompt([ticket]));
         if (step === 'mmswitch') {
             await ticketStore.update(ticket._id, { activeAt: new Date() });
-            return interaction.update(cardPayload(`now talking to ${name}. your messages will be routed there until you switch again.`));
+            return interaction.update(cardPayload(`routed to ${name} until switched`));
         }
         const guild = client.guilds.cache.get(ticket.guildId);
         await interaction.update(cardPayload('closing…'));
@@ -8325,7 +8539,7 @@ async function runModmailCommand(interaction, { isMod, isManager }) {
         if (!settings.enabled || !settings.channelId) return interaction.reply({ content: 'modmail is off. set it up with `/modmail setup` first.', ephemeral: true });
         const user = options.getUser('user');
         const text = (options.getString('message') || '').trim();
-        if (!user || user.bot) return interaction.reply({ content: 'pick a user who is not a bot.', ephemeral: true });
+        if (!user || user.bot) return interaction.reply({ content: 'bots not allowed', ephemeral: true });
         if (!interaction.sourceMessage) await interaction.deferReply({ ephemeral: true });
         const current = await ticketStore.findOne({ guildId: guild.id, userId: user.id, status: 'open' });
         const opened = current ? { ticket: current, thread: await ticketThread(current) } : await openTicket(guild, user, interaction.user.id);
@@ -8458,10 +8672,10 @@ async function renderModStats(guild, days, moderator) {
         s.total += 1;
         s.kinds[key] = (s.kinds[key] || 0) + 1;
     };
-    if (supabase) {
+    if (database) {
         let from = 0;
         for (let page = 0; page < 10; page++) {
-            const { data, error } = await supabase.from('infractions').select('moderator_id,action_type').eq('guild_id', guild.id).gte('created_at', since.toISOString()).range(from, from + 999);
+            const { data, error } = await database.from('infractions').select('moderator_id,action_type').eq('guild_id', guild.id).gte('created_at', since.toISOString()).range(from, from + 999);
             if (error || !data?.length) break;
             for (const row of data) bump(row.moderator_id, INFRACTION_TYPES[row.action_type] || 'warn');
             if (data.length < 1000) break;
@@ -8997,7 +9211,7 @@ async function handlePermsComponent(interaction) {
                 { name: 'denied', value: picks.deny.map(p => PERM_LABELS[p]).join(', ') }
             ]
         });
-        return interaction.editReply(cardPayload(lines.join('\n'), [], failed.length ? 'okite can only allow or deny permissions it has itself.' : null));
+        return interaction.editReply(cardPayload(lines.join('\n'), [], failed.length ? 'can only toggle permissions okite holds itself' : null));
     }
 
     if (step === 'pmclear') {
@@ -9136,7 +9350,7 @@ async function handleOutsideBan(ban, settle) {
         ]
     });
 
-    if (infraction && supabase) {
+    if (infraction && database) {
         await runBanSnapshot({ guild: ban.guild, target: ban.user, infraction, moderatorId, deleteAfter: false });
     }
 }

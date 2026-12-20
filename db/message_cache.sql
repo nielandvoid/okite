@@ -1,4 +1,3 @@
--- messages, 72h
 create table if not exists message_cache (
     guild_id text not null,
     message_id text not null,

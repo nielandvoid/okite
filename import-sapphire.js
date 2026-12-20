@@ -1,7 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-const { createClient } = require('@supabase/supabase-js');
+const { openDatabase } = require('./database');
 
 const guildId = process.argv[2];
 const confirmed = process.argv.includes('--yes');
@@ -11,7 +11,7 @@ if (!/^\d{15,25}$/.test(guildId || '')) {
     console.error('usage: node import-sapphire.js <guild id> [--file=name] [--yes]');
     process.exit(1);
 }
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
+const database = openDatabase();
 
 const ACTIONS = { WARN: 'manual', MASSWARN: 'manual', MUTE: 'mute', MASSMUTE: 'mute', KICK: 'kick', BAN: 'ban', MASSBAN: 'ban' };
 
@@ -73,13 +73,13 @@ function parseDuration(text) {
     console.log('oldest:', rows[0].created_at, ' newest:', rows.at(-1).created_at);
     if (skipped.length) console.log(`skipped ${skipped.length} without a usable date or user:`, skipped.join(', '));
 
-    const { count: existing, error } = await supabase.from('infractions').select('id', { count: 'exact', head: true }).eq('guild_id', guildId);
+    const { count: existing, error } = await database.from('infractions').select('id', { count: 'exact', head: true }).eq('guild_id', guildId);
     if (error) { console.error('could not read infractions:', error.message); process.exit(1); }
     if (existing) { console.error(`guild ${guildId} already has ${existing} infractions; not importing on top of them.`); process.exit(1); }
     if (!confirmed) { console.log('dry run. add --yes to write them.'); return; }
 
     for (let i = 0; i < rows.length; i += 200) {
-        const { error: insertError } = await supabase.from('infractions').insert(rows.slice(i, i + 200));
+        const { error: insertError } = await database.from('infractions').insert(rows.slice(i, i + 200));
         if (insertError) { console.error(`failed at row ${i}: ${insertError.message}. nothing after this was written; delete the guild's rows before retrying.`); process.exit(1); }
         console.log(`wrote ${Math.min(i + 200, rows.length)}/${rows.length}`);
     }

@@ -1,5 +1,5 @@
 require('dotenv').config();
-const { createClient } = require('@supabase/supabase-js');
+const { openDatabase } = require('./database');
 
 const guildId = process.argv[2];
 const confirmed = process.argv.includes('--yes');
@@ -7,13 +7,13 @@ if (!/^\d{15,25}$/.test(guildId || '')) {
     console.error('usage: node delete-server-data.js <guild id> [--yes]');
     process.exit(1);
 }
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
+const database = openDatabase();
 const TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans', 'guild_snapshots'];
 
 (async () => {
     const counts = {};
     for (const table of TABLES) {
-        const { count, error } = await supabase.from(table).select('*', { count: 'exact', head: true }).eq('guild_id', guildId);
+        const { count, error } = await database.from(table).select('*', { count: 'exact', head: true }).eq('guild_id', guildId);
         if (error) { console.error(`could not read ${table}: ${error.message}`); process.exit(1); }
         counts[table] = count;
     }
@@ -21,10 +21,11 @@ const TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans',
     if (!confirmed) { console.log('dry run. add --yes to delete it all, settings included.'); return; }
 
     for (const table of TABLES) {
-        const { error } = await supabase.from(table).delete().eq('guild_id', guildId);
+        const { error } = await database.from(table).delete().eq('guild_id', guildId);
         if (error) { console.error(`failed on ${table}: ${error.message}. run it again to finish.`); process.exit(1); }
     }
-    await supabase.from('bot_state').delete().in('key', [`case_floor:${guildId}`, `guild_left:${guildId}`]);
+    const { error } = await database.from('bot_state').delete().in('key', [`case_floor:${guildId}`, `guild_left:${guildId}`]);
+    if (error) throw error;
     if (process.env.MONGODB_URI) {
         const mongoose = require('mongoose');
         await mongoose.connect(process.env.MONGODB_URI);

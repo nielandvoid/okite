@@ -3,7 +3,7 @@ const { guildModmail, dmModmail } = require("./modmail-commands");
 
 const commands = [
     new ContextMenuCommandBuilder()
-        .setName("lookup")
+        .setName("cite")
         .setType(ApplicationCommandType.Message)
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
 
@@ -16,6 +16,16 @@ const commands = [
         .setName("reply")
         .setType(ApplicationCommandType.Message)
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+    new ContextMenuCommandBuilder()
+        .setName("react")
+        .setType(ApplicationCommandType.Message)
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+    new ContextMenuCommandBuilder()
+        .setName("forward")
+        .setType(ApplicationCommandType.Message)
+        .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
     new SlashCommandBuilder()
         .setName("setlog")
@@ -243,8 +253,8 @@ const commands = [
         .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
         .addUserOption(o => o.setName("user").setDescription("user").setRequired(true))
         .addStringOption(o => o.setName("duration").setDescription("duration (default: permanent)").setAutocomplete(true))
-        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule)").setAutocomplete(true))
-        .addStringOption(o => o.setName("reason").setDescription("ban reason (400 chars)").setMaxLength(400))
+        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule / --r)").setAutocomplete(true))
+        .addStringOption(o => o.setName("reason").setDescription("ban reason (long-option --reason) (400 chars)").setMaxLength(400))
         .addBooleanOption(o => o.setName("urgent").setDescription("delete the last 7 days immediately, save nothing (long-option --urgent / -u)"))
         .addBooleanOption(o => o.setName("silent").setDescription("skip the DM (long-option --silent / -s)"))
         .addStringOption(o => o.setName("modnote").setDescription("add an extra note, (long-option --modnote / --mn)").setMaxLength(500)),
@@ -256,7 +266,9 @@ const commands = [
         .addIntegerOption(o => o.setName("count").setDescription("message count (1-1000)").setMinValue(1).setMaxValue(1000).setRequired(true))
         .addUserOption(o => o.setName("user1").setDescription("user-1"))
         .addUserOption(o => o.setName("user2").setDescription("user-2"))
-        .addUserOption(o => o.setName("user3").setDescription("user-3")),
+        .addUserOption(o => o.setName("user3").setDescription("user-3"))
+        .addStringOption(o => o.setName("keyword").setDescription("filter by word or phrase (long-option --keyword / --has) (200 chars)").setMaxLength(200))
+        .addBooleanOption(o => o.setName("exact").setDescription("match whole words or phrases (long-option --exact)")),
 
     new SlashCommandBuilder()
         .setName("obliterate")
@@ -269,7 +281,7 @@ const commands = [
         .setDescription(help.kick.summary)
         .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
         .addUserOption(o => o.setName("user").setDescription("user").setRequired(true))
-        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule)").setAutocomplete(true))
+        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule / --r)").setAutocomplete(true))
         .addStringOption(o => o.setName("reason").setDescription("reason (400 chars)").setMaxLength(400))
         .addBooleanOption(o => o.setName("silent").setDescription("skip the DM (long-option --silent / -s)"))
         .addStringOption(o => o.setName("modnote").setDescription("add an extra note, (long-option --modnote / --mn)").setMaxLength(500)),
@@ -279,7 +291,7 @@ const commands = [
         .setDescription(help.softban.summary)
         .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
         .addUserOption(o => o.setName("user").setDescription("user").setRequired(true))
-        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule)").setAutocomplete(true))
+        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule / --r)").setAutocomplete(true))
         .addStringOption(o => o.setName("reason").setDescription("reason (400 chars)").setMaxLength(400))
         .addBooleanOption(o => o.setName("silent").setDescription("skip the DM (long-option --silent / -s)"))
         .addStringOption(o => o.setName("modnote").setDescription("add an extra note, (long-option --modnote / --mn)").setMaxLength(500)),
@@ -290,7 +302,7 @@ const commands = [
         .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
         .addUserOption(o => o.setName("user").setDescription("user").setRequired(true))
         .addStringOption(o => o.setName("duration").setDescription("duration (default: permanent)").setAutocomplete(true))
-        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule)").setAutocomplete(true))
+        .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule / --r)").setAutocomplete(true))
         .addStringOption(o => o.setName("reason").setDescription("reason (400 chars)").setMaxLength(400))
         .addBooleanOption(o => o.setName("silent").setDescription("skip the DM (long-option --silent / -s)"))
         .addStringOption(o => o.setName("modnote").setDescription("add an extra note, (long-option --modnote / --mn)").setMaxLength(500)),
@@ -334,7 +346,7 @@ const commands = [
     new SlashCommandBuilder()
         .setName("sendmessage")
         .setDescription(help.sendmessage.summary)
-        .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+        .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
         .addChannelOption(o => o.setName("channel").setDescription("where to send it").setRequired(true))
         .addStringOption(o => o.setName("message").setDescription("what to send (optional when a file is attached) (2000 chars)").setMaxLength(2000))
         .addAttachmentOption(o => o.setName("file").setDescription("file-1"))
@@ -384,7 +396,7 @@ const commands = [
             sub.setName("add")
                .setDescription("record an infraction without a cited message")
                .addUserOption(o => o.setName("user").setDescription("user").setRequired(true))
-               .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule)").setAutocomplete(true))
+               .addStringOption(o => o.setName("rule").setDescription("rule ID or custom (long-option --rule / --r)").setAutocomplete(true))
                .addStringOption(o => o.setName("duration").setDescription("duration (default: permanent)").setAutocomplete(true))
                .addStringOption(o => o.setName("reason").setDescription("reason (1000 chars)").setMaxLength(1000))
                .addBooleanOption(o => o.setName("silent").setDescription("skip the DM (long-option --silent / -s)"))

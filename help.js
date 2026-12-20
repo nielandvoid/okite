@@ -1,31 +1,31 @@
 module.exports = {
     ban: {
         summary: 'ban a user',
-        syntax: 'ban <user> [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]',
-        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--silent` / `-s` — suppress DM\n`--modnote` / `--mn` — append DM note\n`--rule` — associate rule ID\ndefault duration: `permanent`\ncleanup policy: `bancleanup`\nreply-targeting supported.',
+        syntax: 'ban <user> [duration] [--urgent] [--silent] [--rule <id> | --r <id>] [reason] [--mn <note>]',
+        desc: 'native discord ban (IP-enforced). supports temporary and indefinite bans.\n`--urgent` / `-u` — immediate purge; bypasses archival\n`--silent` / `-s` — suppress DM\n`--modnote` / `--mn` — append DM note\n`--rule` / `--r` — associate rule ID\ndefault duration: `permanent`\ncleanup policy: `bancleanup`\nreply-targeting supported.',
         perm: 'Ban Members'
     },
     massban: {
         summary: 'ban several users at once',
-        syntax: 'massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]',
-        desc: 'bans 2 to 25 users with the same reason. asks for confirmation.\neach ban works like `ban` and gets its own infraction, DM and transcript. the reply lists what happened to each user.',
+        syntax: 'massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id> | --r <id>] [reason] [--mn <note>]',
+        desc: 'bans 2 to 25 users with the same reason. quote names with spaces and use `--reason` after a list of names. asks for confirmation.\neach ban works like `ban` and gets its own infraction, DM and transcript. the reply lists what happened to each user.',
         perm: 'Ban Members'
     },
     kick: {
         summary: 'kick a user',
-        syntax: 'kick <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
-        desc: 'kicks a user.\nthe user is removed from the server and an infraction is recorded. their messages are kept, and they can rejoin with a new invite. cite a rule with [--rule <id>], or give a [reason].',
+        syntax: 'kick <user> [--silent] [--rule <id> | --r <id>] [reason] [--mn <note>]',
+        desc: 'kicks a user.\nthe user is removed from the server and an infraction is recorded. their messages are kept, and they can rejoin with a new invite. cite a rule with [--rule <id> | --r <id>], or give a [reason].',
         perm: 'Kick Members'
     },
     softban: {
         summary: 'ban + instantaneous unban; purges recent messages + kicks the user essentially',
-        syntax: 'softban <user> [--silent] [--rule <id>] [reason] [--mn <note>]',
+        syntax: 'softban <user> [--silent] [--rule <id> | --r <id>] [reason] [--mn <note>]',
         desc: 'ban → immediate unban. removes guild membership without restricting re-entry.\nmessage retention governed by `bancleanup`. manual ban reversals within 60s are classified as softbans.',
         perm: 'Ban Members'
     },
     mute: {
         summary: 'mute / time-out user',
-        syntax: 'mute <user> [duration] [--silent] [--rule <id>] [reason] [--mn <note>]',
+        syntax: 'mute <user> [duration] [--silent] [--rule <id> | --r <id>] [reason] [--mn <note>]',
         desc: 'native discord timeout.\ndurations exceeding discord\'s 28-day cap are renewed automatically. indefinite timeouts persist until revoked.\ndefault duration: `permanent`\naliases: `m`, `timeout`',
         perm: 'Timeout Members'
     },
@@ -68,7 +68,7 @@ module.exports = {
     whois: {
         summary: 'member info',
         syntax: 'whois [user]',
-        desc: 'aggregated user metadata, guild membership, roles, active timeout, boost status, infraction history, mod-notes and modmail tickets.\nresolution: mention / ID\nnon-members: ID only\naliases: `userinfo`, `ui`',
+        desc: 'aggregated user metadata, guild membership, roles, active timeout, boost status, infraction history, mod-notes and modmail tickets.\nresolution: username / display name / nickname / mention / ID\nnon-members: ID only\naliases: `userinfo`, `ui`',
         perm: 'Manage Messages'
     },
     note: {
@@ -125,11 +125,17 @@ module.exports = {
         desc: 'sets slowmode to a time like `5s`, `10s`, `2m`, `1h` (up to 6 hours), or `off`. `revert` goes back to the slowmode the channel had before the last change, or to none if okite has no record of one. the previous value is kept in memory until okite restarts. [#channel] defaults to the current one. alias: `slow`.',
         perm: 'Manage Channels'
     },
+    forward: {
+        summary: 'forward a message via okite',
+        syntax: 'forward [#channel ...] (as a reply)\nforward <message link or ID> [#channel ...]',
+        desc: 'reply with `forward` to pick channels, or mention up to 25 channels in this server. IDs use the current channel. use a message link for another channel. also available under Apps → forward.',
+        perm: 'Administrator'
+    },
     sendmessage: {
         summary: 'send message as okite',
         syntax: 'sendmessage #channel [message]',
-        desc: 'post a message as the bot.\nattachment limit: `10` (prefix) / `3` (slash)\nmentions: admins can ping `@everyone` and `@here` only\naudit logging: mandatory\nalias: `say`',
-        perm: 'Manage Messages'
+        desc: 'bot-authored message relay with native attachment support.\nleading prefix commands execute under the invoking administrator\'s identity. backtick-wrapped commands are treated as plaintext.\nattachment limit: `10` (prefix) / `3` (slash)\nnested relays: disabled\nmention parsing: enabled\naudit logging: mandatory\nalias: `say`',
+        perm: 'Administrator'
     },
     unmute: {
         summary: 'unmute / remove a user\'s timeout',
@@ -139,8 +145,8 @@ module.exports = {
     },
     purge: {
         summary: 'purge',
-        syntax: 'purge <count> [user ...]',
-        desc: 'bulk message deletion. supports user and reply-range filtering.\ndeletion limit: `1000`\nuser filters: `10` (prefix) / `3` (slash)\nrange confirmation threshold: `200`\nmessages older than 14d fall back to individual deletion. purge logs precede deletion.',
+        syntax: 'purge <count> [user ...]\npurge <count> [--exact] --has <word or phrase>',
+        desc: 'bulk message deletion. supports user, keyword and reply-range filtering.\n`--has` / `--keyword` — case-insensitive substring match\n`--exact` — whole-word / phrase match; precedes `--has`\nscan limit: `1000`\nuser filters: `10` (prefix) / `3` (slash)\nrange confirmation threshold: `200`\nmessages older than 14d fall back to individual deletion. purge logs precede deletion.',
         perm: 'Manage Messages'
     },
     'obliterate': {
@@ -151,7 +157,7 @@ module.exports = {
     },
     cite: {
         summary: 'cite a rule against a message',
-        syntax: 'cite <rule id> [--silent] [--mn <note>]\ncite custom <reason> [--silent] [--mn <note>]',
+        syntax: 'cite <rule id | --rule <id> | --r <id>> [--silent] [--mn <note>]\ncite custom <reason> [--silent] [--mn <note>]',
         desc: 'cites a rule against a message.\nused as a reply. the message, its attachments and the rule are logged to the citation-logs, and an infraction is recorded for the author. then the message is deleted (unless `autopurge parent` is off). nothing is deleted before the log write succeeds.',
         perm: 'Manage Messages'
     },
@@ -169,7 +175,7 @@ module.exports = {
     },
     warn: {
         summary: 'warn a member',
-        syntax: 'warn <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]',
+        syntax: 'warn <user> [rule|custom | --rule <id> | --r <id>] [duration] [--silent] [reason] [--mn <note>]',
         desc: 'records a warning on the member and DMs them. works as a reply to their message too. alias for `infraction add`.',
         perm: 'Manage Messages'
     },
@@ -187,7 +193,7 @@ module.exports = {
     },
     infraction: {
         summary: 'lists users\' infractions',
-        syntax: 'infraction\ninfraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
+        syntax: 'infraction\ninfraction view <id>\ninfraction user <user>\ninfraction moderator <user>\ninfraction recent\ninfraction add <user> [rule|custom | --rule <id> | --r <id>] [duration] [--silent] [reason] [--mn <note>]\ninfraction edit <id> <reason>\ninfraction void <id> <reason> [--silent] [--mn <note>]\ninfraction restore <id>\ninfraction delete <id> [--silent] [--mn <note>]',
         desc: 'guild-scoped infraction index. case IDs are sequential and non-reusable.\n`view` — case lookup\n`user` — target history\n`moderator` — issuer history\n`recent` — latest 25 records\n`add` — manual entry\n`edit` — amend reason\n`void` — invalidate without deletion\n`restore` — reinstate voided record\n`delete` — irreversible deletion; logged prior to execution\naliases: `cases`, `case`, `modlog`, `modlogs`, `infractions`, `inf`, `history`',
         perm: 'Manage Messages'
     },
@@ -200,13 +206,13 @@ module.exports = {
     setlog: {
         summary: 'configure log-channels by log-type',
         syntax: 'setlog <#channel> [general|citation|purge|moderation|messages|members|voice|server]\nsetlog reset [type]',
-        desc: 'routes a log type to a channel.\nunset types fall back to `general`, and `general` is the default when [type] is omitted. `reset` clears one. the channel must be a text channel that can be written to.',
+        desc: 'routes a log type to a channel.\n`purge` falls back to `messages`, then `general`. other unset types use `general`, which is the default when [type] is omitted. `reset` clears one. the channel must be a text channel that can be written to.',
         perm: 'Manage Channels'
     },
     logchannels: {
         summary: 'view log-channels',
         syntax: 'logchannels',
-        desc: 'shows the log channels.\nevery log type is listed with the channel it resolves to, including the `general` fallback.',
+        desc: 'shows the log channels.\nevery log type is listed with its destination. `purge` uses `messages` before falling back to `general`.',
         perm: 'Manage Channels'
     },
     prefix: {
@@ -272,7 +278,7 @@ module.exports = {
     messagelogs: {
         summary: 'enable / disable message logs',
         syntax: 'messagelogs\nmessagelogs on|off',
-        desc: 'turns message logging on for this server. it is **off by default**.\nwhen on, okite keeps a 72 hour copy of messages so edits and deletes can be logged with their text, and indexes message ids for ban transcripts. when off, nothing is stored, edits and deletes are not logged, and a ban has no transcript. per server.',
+        desc: 'turns message logging on for this server. it is **off by default**.\nwhen on, okite caches messages for 31 days for edit and delete logs and indexes message ids for 7 days for ban transcripts. run `/messagelogs` without options to check the current setting.',
         perm: 'Manage Channels'
     },
     timezone: {
@@ -289,8 +295,8 @@ module.exports = {
     },
     rule: {
         summary: 'configure server-rules',
-        syntax: 'rule list\nrule remove <id>',
-        desc: 'lists or removes rules.\nrules are stored per server, and every infraction keeps a snapshot of the rule text from when it was recorded. use `/rule add` to add one.',
+        syntax: 'rule list [id]\nrule list --has <word or phrase>\nrule remove <id>',
+        desc: 'lists or removes rules. use `rule list <id>` to see a single rule or a whole block (for example, `r1`), or `rule list --has <word or phrase>` to search rule titles, descriptions and text.\nrules are stored per server, and every infraction keeps a snapshot of the rule text from when it was recorded. use `/rule add` to add one.',
         perm: 'Manage Channels'
     },
     'security-audit': {
@@ -302,7 +308,7 @@ module.exports = {
     ping: {
         summary: 'show latency / uptime',
         syntax: 'ping',
-        desc: 'shows latency + uptime.\ngateway ping\ndiscord API latency\ndatabase latency (supabase / mongodb)\nuptime',
+        desc: 'shows latency + uptime.\ngateway ping\ndiscord API latency\ndatabase latency (sqlite / mongodb)\nuptime',
         perm: 'Manage Messages'
     },
     help: {

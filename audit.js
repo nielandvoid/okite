@@ -122,7 +122,7 @@ async function auditGuild(guild, { logChannelIds = [] } = {}) {
             if (missing.length) add('medium', 'okite', 'okite is missing permissions', [list(missing)]);
         }
         const above = staffRoles.filter(r => r.position >= myPos && r.id !== myTop.id && ROLE_PERMS.some(([n, f]) => ['Ban Members', 'Kick Members', 'Moderate Members', 'Manage Messages'].includes(n) && r.permissions.has(f, false)));
-        if (above.length) add('low', 'okite', `moderator roles above okite (${above.length}): okite can't act on their members`, cap(above.map(r => r.name)));
+        if (above.length) add('low', 'okite', `moderator roles above okite (${above.length}): out of hierarchy`, cap(above.map(r => r.name)));
     }
 
     const server = [];
@@ -165,7 +165,7 @@ async function auditGuild(guild, { logChannelIds = [] } = {}) {
         const c = guild.channels.cache.get(id);
         if (!c || !me) continue;
         const p = c.permissionsFor(me);
-        if (!p?.has(P.ViewChannel) || !p.has(P.SendMessages)) add('medium', 'channels', `okite cannot write in its log channel ${named(c)}`, []);
+        if (!p?.has(P.ViewChannel) || !p.has(P.SendMessages)) add('medium', 'channels', `cannot write in log channel ${named(c)}`, []);
     }
 
     const opened = [];

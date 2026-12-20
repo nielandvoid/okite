@@ -29,7 +29,7 @@ most commands also work with a prefix (default `!`, change it per server with `/
 - `/honeypot [channel] [action] [off]` (`!honeypot #channel [softban|ban|mute]`, `!honeypot off`, Manage Channels): a trap channel. anyone who is not staff and posts there is softbanned by default (which removes their messages from the last day), or banned, or muted for a day; the message is deleted, an infraction is recorded and it is logged. with `invite:true` (off by default) the softban DM includes a one-use, 7-day invite to rejoin.
 - `/appeals setup|off|add|remove|block|unblock|list` (`!appeals`, `!appeals setup #channel`, `!appeals add <question> | <hint>`, `!appeals block @user`, Manage Channels): appeals for bans, mutes, kicks and warnings. when on, those DMs get an Appeal button that opens a form titled like "r/Server - Appeal Ban" with the server's questions (up to 7; `{action}` in a question becomes banned, muted, kicked or warned; until you add your own, each action gets two default questions worded for it). answers are posted in the appeal channel with the infraction and Accept / Deny / Deny + Block buttons (Ban Members). accept lifts the ban or mute, voids the infraction and DMs them; deny DMs them with an optional note and they can appeal that action again after 7 days; deny and block stops them appealing altogether. the Appeal button is in the DM, so `userdms` has to be on. `--silent` skips the DM. appeals are stored in MongoDB (or in memory without it). if a mute ends or a ban is lifted before anyone answers, the available options change to Void infraction (clears the record and DMs them), Review (opens the case) and Ok (closes it, record kept).
 - `/bancleanup [enabled] [days]` (or `!bancleanup on|off 7`): **on by default** (Manage Channels). when on, `ban` and `softban` scan the user’s messages across accessible channels (lookback: 7d by default, 30d max), post a transcript and archive the attachments in the log channel, then delete those messages from chat right away. the log card has archive / erase buttons. it works without `/messagelogs`. when off, their messages stay up until staff answer the save prompt. `ban --urgent` still deletes immediately and saves nothing.
-- `/messagelogs [enabled]` (or `!messagelogs on|off`): **off by default**, opt-in per server (Manage Channels). when on, okite caches messages for 72 hours for edit and delete logs, and indexes message IDs for ban transcripts. `/bancleanup` works independently. run `/messagelogs` without options to check the setting.
+- `/messagelogs [enabled]` (or `!messagelogs on|off`): **off by default**, opt-in per server (Manage Channels). when on, okite caches messages for 31 days for edit and delete logs, and indexes message IDs for ban transcripts. `/bancleanup` works independently. run `/messagelogs` without options to check the setting.
 - purge logs: a plain-text preview of the purged messages (whole messages, up to `PURGE_PREVIEW_CHARS`, default 2600, at most 3000, then `… and N more in the transcript`) and the full transcript attached as `.txt` and `.md`, all in one message. the time before each preview line is monospace so names line up; it uses the server's time zone, set with `/timezone UTC+5:30` (or `!timezone`, `-4`, or a name like `Asia/Kolkata`; `reset` clears it). `LOG_TIMEZONE` in `.env` is the default for servers that have not set one, and UTC when neither is set. the zone is used for times written into text (the purge preview); Discord timestamps, like the dates in infraction history, follow each reader's own time zone. without MongoDB the setting is one value for the whole bot.
 
 ## ban, kick, softban, mute
@@ -38,11 +38,10 @@ most commands also work with a prefix (default `!`, change it per server with `/
 - durations: `30m`, `12h`, `7d`, `2w`, `1d12h`, or `permanent` (the default). `/infraction add` also accepts a duration; `!infraction add @user r4 7d reason` and `... r4 reason 7d` both work.
 - mutes use native Discord timeouts (28d cap). okite auto-renews longer and permanent mutes and reapplies them on rejoin. `/unmute` or manually clearing the timeout ends the mute. expiry checks run every minute for bans and mutes, including after a restart.
 - every one of these is recorded as an infraction (kick, softban, mute and ban types) and shows up in `/infraction user`. kick needs **Kick Members**, mute and unmute need **Timeout Members**, ban and softban need **Ban Members**.
-- timed bans and mutes need the extra columns in `db/infractions_duration.sql`. without them, bans and mutes don’t expire automatically.
 
 ## restarts and backups
-okite uses Supabase and local files to keep state between restarts:
-- **message cache:** the last 72 hours of messages (text, author, attachment details; bots excluded) are written to the `message_cache` table in small batches (run `db/message_cache.sql`). on a discord.js cache miss, edit and delete logs fall back to this table for the author and message text. rows older than 72 hours are pruned automatically.
+okite uses SQLite and local files to keep state between restarts:
+- **message cache:** the last 31 days of messages (text, author, attachment details; bots excluded) are written to the `message_cache` table in SQLite (`db/sqlite.sql` is applied automatically). on a discord.js cache miss, edit and delete logs fall back to this table for the author and message text. rows older than 31 days are pruned automatically.
 - **pending writes:** on `SIGINT` / `SIGTERM`, okite tries to write to the database before exiting. any pending writes go to `data/spool.json` for retry on startup. a forced shutdown can cause a few seconds of data loss.
 - **purge marks:** the first click of `mark / purge range` is saved to `data/state.json` and restored (marks older than 6 hours are dropped).
 - settings, infractions, timed bans and mutes, and pending ban prompts are stored in the database. `OKITE_DATA_DIR` sets the path to the local data directory.
@@ -55,14 +54,14 @@ on startup, okite checks for changes since the last saved timestamp. recovered e
 - messages from the last 24 hours that are gone from their channels are logged with author and text, as a transcript file if there are more than 5 in one channel. edited ones are logged with before and after, and messages sent during the gap are stored so they can be logged later.
 - the summary in the general log lists downtime, recovered events and any failed checks.
 
-okite saves the current timestamp to the database and `data/state.json` every 15 seconds and on clean shutdown. run `db/catch_up.sql` in Supabase. by default, downtime under 30 seconds is ignored.
+okite saves the current timestamp to the database and `data/state.json` every 15 seconds and on clean shutdown. by default, downtime under 30 seconds is ignored.
 
 joins, leaves and messages sent and deleted during downtime can't be recovered. events in the last 15 seconds before a crash may be logged twice. missing messages count as deleted, but the comparison alone doesn't show who deleted them.
 
 set `CATCHUP=off` in `.env` to skip these checks. `CATCHUP_MIN_GAP_SECONDS` sets the minimum downtime (default 30s). `CATCHUP_MAX_REQUESTS` limits Discord API requests per server (default 300).
 
 ## ping
-`/ping` (anyone) or `!ping` (staff) lists gateway latency, Discord API latency, database latency (Supabase and MongoDB if configured) and uptime.
+`/ping` (anyone) or `!ping` (staff) lists gateway latency, Discord API latency, database latency (SQLite and MongoDB if configured) and uptime.
 
 ## aliases
 an alias is a prefix command you define that runs another command. `!alias add flagcase infraction add` lets you use `!flagcase @user r4 spamming` instead of `!infraction add @user r4 spamming`. `!alias list` lists the current aliases and `!alias remove <name>` deletes one. `/alias` does the same and needs Manage Channels.
@@ -82,7 +81,7 @@ message edit and delete logs need `/messagelogs`. ban transcripts are built by `
 the Server Members and Message Content intents are privileged; Discord can lock them for an app until it passes review. if Discord refuses them (`Used disallowed intents`), okite logs `reduced mode` and logs in again without them instead of staying offline. slash commands and context menus keep working (`/ban`, `/kick`, `/mute`, `/infraction`, `/rule`, `/lock`, `lookup`, mark / purge range, reply). prefix commands (`!ban`, `!purge` ...), message text in the logs and join / leave / role / nickname logs are off until the intents are approved.
 
 ## prerequisites
-* **node.js** (v18.x or higher recommended)
+* **node.js** (v24 or higher recommended)
 * a Discord bot token & client ID
 
 ## self-host
@@ -93,8 +92,7 @@ the Server Members and Message Content intents are privileged; Discord can lock 
    CLIENT_ID=your_client_id_here
    # optional
    MONGODB_URI=...          # per-server rules, log channel, lock state
-   SUPABASE_URL=...         # infractions (run db/infractions.sql, or db/infractions_migration_cases.sql plus db/infractions_reason.sql on an existing table, plus db/infractions_duration.sql, db/ban_snapshots.sql for `/ban`, db/message_cache.sql for restart-proof delete logs, and db/catch_up.sql for the catch-up after downtime)
-   SUPABASE_SERVICE_KEY=...   # run db/infractions.sql (or db/infractions_migration_cases.sql on an existing table)
+   OKITE_DATA_DIR=...       # optional directory for okite.sqlite and local state (default: data/)
    ```
 3. install dependencies & deploy commands:
    ```bash

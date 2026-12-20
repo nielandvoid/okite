@@ -1,6 +1,6 @@
 # Okite: Privacy Policy
 
-Last updated: 2026-12-12
+Last updated: 2026-12-20
 
 Okite is a Discord moderation bot. Server admins add it to their own server, configure it there, and decide who can use it. This page describes what Okite stores, why, for how long, and how to have it removed.
 
@@ -16,7 +16,7 @@ Okite only reads what Discord sends to bots in servers it has been added to. It 
 
 **Message index** (7 days): message ID, channel ID, author ID, whether it had attachments, and the time sent. It contains no message text. It exists so a ban transcript can be built from a user's recent messages. With ban cleanup on (the default), a ban or softban also reads that user's recent channel history, up to the days the server set (7 by default), builds a transcript in the server's log channel and deletes those messages. This reading is not stored. To find those messages okite uses Discord's own message search for that user in the server, and `/obliterate` uses it for all of the user's messages. The results are used to build the transcript and delete the messages, and are not stored.
 
-**Message cache** (72 hours): the text of recent messages, the author, and attachment details, excluding messages from bots. It exists so edit and delete logs still show what was said after a restart. Entries older than 72 hours are removed automatically.
+**Message cache** (31 days): the text of recent messages, the author, and attachment details, excluding messages from bots. It exists so edit and delete logs still show what was said after a restart. The bot prunes expired entries hourly, based on the original send time. If text is unavailable, the message index can still identify the author. Server admins can check the retention period with `/messagelogs`.
 
 **User notifications** (on by default, per server): an admin can turn them off with `/userdms enabled:false`. While they are on, okite sends a direct message to a member when a moderator bans, softbans, kicks, mutes, unmutes or warns them, when their mute ends, when a moderator cites one of their messages, or when an infraction against them is voided or deleted. It contains the server name, what happened, the reason and rule the moderator gave, the duration, the infraction number and, only if the server chose to, the moderator's name. A moderator can skip it for any one action with `--silent`. Okite does not keep a copy of the message and does not read replies. If the member's direct messages are closed, nothing is sent.
 
@@ -50,11 +50,11 @@ Okite does not sell, rent or share data, does not use it for advertising or anal
 
 ## Where data is processed
 
-Okite runs on a hosting provider (Render). Infractions and message data are stored in Supabase, and server settings in MongoDB Atlas. Discord delivers the messages and events. Access to the stored data is limited to the person who operates Okite.
+Okite runs on Oracle Cloud. Infractions, message data, pending ban prompts and recovery snapshots are stored in SQLite on the bot host. Server settings are stored in MongoDB Atlas. Discord delivers the messages and events. Access to the stored data is limited to the person who operates Okite.
 
 ## How long data is kept
 
-- Message index: 7 days. Message cache: 72 hours. Both only while an admin has message logs turned on for that server.
+- Message index: 7 days. Message cache: 31 days. Both are collected only while an admin has message logs turned on for that server.
 - Infractions, including the text of any message cited in them: until a moderator deletes them (`/infraction delete`), or until the server's data is deleted.
 - Server settings, appeals, modmail tickets and mod notes: until the server's data is deleted. Mod notes can also be removed by moderators with `/note remove`.
 - Temporary roles: until the role is removed.
