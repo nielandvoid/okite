@@ -10,8 +10,8 @@
         "id": "r1_2",
         "group": "Civil Discourse",
         "label": "Rule 1.2: Hate & Inclusivity",
-        "desc": "No hate speech, slurs, stereotyping, or invalidating someone's identity.",
-        "text": ">>> **Rule #1.2: Hate & Inclusivity**\n- Hate speech, hate mongering, and hateful imagery are not allowed.\n- No stereotyping, bigotry, slurs, or prejudice based on race, ethnicity, origin, language, gender, sexual orientation, religion, caste, or appearance.\n- No coded language or dog-whistling.\n- Do not exclude anyone or invalidate their identity.\n- Jokes about sexual orientation, gender, or sex are held to a stricter standard; intent is not a defence.\n- Do not mock religious figures to troll."
+        "desc": "No hate speech, slurs, stereotyping, bigotry, or invalidating someone's identity (no homophobia, transphobia, queerphobia, biphobia, lesbophobia, aphobia, xenophobia, Islamophobia, racism, sexism, misogyny, misandry, ableism, casteism, or antisemitism).",
+        "text": ">>> **Rule #1.2: Hate & Inclusivity**\n- Hate speech, hate mongering, and hateful imagery are not allowed.\n- No stereotyping, bigotry, slurs, or prejudice based on race, ethnicity, origin, language, gender, sexual orientation, religion, caste, disability, or appearance.\n- No racism, casteism, colorism, sexism, misogyny, misandry, ableism, ageism, classism, or body-shaming.\n- No homophobia, transphobia, queerphobia, biphobia, lesbophobia, aphobia (acephobia/arophobia), enbyphobia, intersexphobia, xenophobia, Islamophobia, Hinduphobia, Christianophobia, or antisemitism.\n- No coded language or dog-whistling.\n- Do not exclude anyone or invalidate their identity.\n- Jokes about sexual orientation, gender, or sex are held to a stricter standard; intent is not a defence.\n- Do not mock religious figures to troll."
     },
     {
         "id": "r1_3",
@@ -87,8 +87,8 @@
         "id": "r4_1",
         "group": "Prohibited Content",
         "label": "Rule 4.1: Doxxing, Intimate Media & Illegal Content",
-        "desc": "No personal information, intimate media without consent, illegal goods, or piracy.",
-        "text": ">>> **Rule #4.1: Doxxing, Intimate Media & Illegal Content**\n- No doxxing. Personal information (full name, location, email, phone, passwords, handles, or anything that identifies a person) needs their consent. Public figures are an exception for their public role.\n- No intimate media of anyone without their consent. This means an immediate ban and a report, and is enforced most strictly where minors are involved.\n- No transactions involving illegal goods such as drugs. Discussing them is fine.\n- No pirated content, including links to pirated material or to groups and drives that share it."
+        "desc": "No doxxing, non-consensual intimate media, illegal transactions, piracy or piracy discussions.",
+        "text": ">>> **Rule #4.1: Doxxing, Intimate Media & Illegal Content**\n- No doxxing. Personal information (full name, location, email, phone, passwords, handles, or anything that identifies a person) needs their consent. Public figures are an exception for their public role.\n- No intimate media of anyone without their consent. This means an immediate ban and a report, and is enforced most strictly where minors are involved.\n- No transactions involving illegal goods such as drugs. Discussing them is fine.\n- **No piracy.** Do not share, request, promote or encourage the use of pirated content. This includes naming or linking to sources, groups or drives distributing such material, suggesting methods of obtaining it, or advising on its safer use. **Initiating or participating in discussions related to piracy is prohibited**, regardless of whether any material is directly shared."
     },
     {
         "id": "r4_2",

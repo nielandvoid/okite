@@ -1,11 +1,17 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { prefixTarget, readTarget } = require('../prefix-target');
+const { prefixTarget, readTarget, expandModerationOptions } = require('../prefix-target');
 
 const id = '123456789012345678';
 const parse = (command, text, replying = false) => prefixTarget(command, text, {
     subs: { user: 'user', view: 'view', moderator: 'moderator', mod: 'moderator', recent: 'recent', add: 'add', void: 'void' },
     duration: word => word === '1h', isChannel: word => word.startsWith('<#'), replying
+});
+
+test('short options separate the member name from moderation arguments and preserve case', () => {
+    for (const flag of ['-mn', '-u', '-U', '-s', '-r', '-R', '-d']) assert.equal(parse('ban', `Jane Doe ${flag} text`).name, 'Jane Doe');
+    assert.equal(expandModerationOptions('-R re-post -r 4.1 -mn read this -u @bob -U -s -d 9h'),
+        '--reason re-post --rule 4.1 --modnote read this --user @bob --urgent --silent --duration 9h');
 });
 
 test('member lookups consume the full display name without swallowing case numbers or channel arguments', () => {
@@ -36,6 +42,8 @@ test('named edits and moderation keep the original tail and reply semantics', ()
         assert.equal(parse(command, text).replace(id), text.replace('"Jane Doe"', id));
     }
     assert.equal(parse('mute', 'Jane Doe 1h reason').replace(id), `${id} 1h reason`);
+    assert.equal(parse('mute', 'Jane Doe 4.1 1h --reason spam').name, 'Jane Doe');
+    assert.equal(parse('infraction', 'add Jane Doe 4 --reason spam').replace(id), `add ${id} 4 --reason spam`);
     assert.equal(parse('kick', 'jane repeated spam').replace(id, 'jane'), `${id} repeated spam`);
     assert.equal(parse('mute', '1h spam', true), null);
     assert.equal(parse('kick', '"Jane Doe" spam', true).name, 'Jane Doe');

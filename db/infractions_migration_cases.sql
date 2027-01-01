@@ -8,7 +8,6 @@ alter table infractions
     add column if not exists voided_at timestamptz,
     add column if not exists void_reason text;
 
--- number rows by created_at, per guild
 update infractions i
 set case_number = n.rn
 from (

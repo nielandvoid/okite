@@ -28,6 +28,5 @@ create index infractions_active_punishments_idx on infractions (action_type, end
 
 alter table infractions enable row level security;
 
--- service_role grants
 grant usage on schema public to service_role;
 grant all on table infractions to service_role;

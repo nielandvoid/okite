@@ -7,9 +7,11 @@ const { randomUUID } = require('node:crypto');
 
 const keys = {
     infractions: ['id'], pending_bans: ['id'], bot_state: ['key'], guild_snapshots: ['guild_id'],
-    message_index: ['guild_id', 'message_id'], message_cache: ['guild_id', 'message_id']
+    message_index: ['guild_id', 'message_id'], message_cache: ['guild_id', 'message_id'],
+    member_invites: ['guild_id', 'user_id'], anti_raid_waves: ['id'], anti_nuke_suspensions: ['id'],
+    scheduled_messages: ['id']
 };
-const json = new Set(['value', 'data', 'refs', 'attachments', 'stickers', 'evidence_urls']);
+const json = new Set(['value', 'data', 'refs', 'attachments', 'stickers', 'evidence_urls', 'user_ids', 'invite_codes', 'banned_ids', 'revoked_codes', 'slowmode_backup', 'removed_roles', 'files']);
 const flags = new Set(['has_attachments', 'delete_after']);
 const defaultFile = () => path.join(process.env.OKITE_DATA_DIR || path.join(__dirname, 'data'), 'okite.sqlite');
 
@@ -94,6 +96,7 @@ class Query {
     eq(k,v) { return this.where(k, '=', v); }
     is(k,v) { return this.where(k, 'IS', v); }
     lt(k,v) { return this.where(k, '<', v); }
+    lte(k,v) { return this.where(k, '<=', v); }
     gt(k,v) { return this.where(k, '>', v); }
     gte(k,v) { return this.where(k, '>=', v); }
     like(k,v) { return this.where(k, 'LIKE', v); }

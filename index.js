@@ -28,6 +28,7 @@ const {
     ComponentType,
     MessageReferenceType,
     ChannelType,
+    OverwriteType,
     Status,
     Routes
 } = require("discord.js"); require("dotenv").config();
@@ -49,6 +50,7 @@ const FULL_INTENTS = [
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildInvites,
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.DirectMessages
 ];
@@ -131,6 +133,12 @@ const Ticket = require('./models/ticket');
 const Note = require('./models/note');
 const TempRole = require('./models/temprole');
 const Departure = require('./models/departure');
+const ReactionRole = require('./models/reactionrole');
+const {
+    createWelcomeBannerStore, buildWelcomeModal, buildWelcomePayload, parseHexColor, safeUrl, resolveThumbnailUrl,
+    MAX_WELCOME_CONFIG_BYTES, exportWelcomeConfig, importWelcomeConfig
+} = require('./welcome');
+const { makePanelId, parseEmojiInput, isAssignableRole, buildPanelPayload, handleReactionRoleInteraction } = require('./reaction-roles');
 const { auditGuild, reportText } = require('./audit');
 const { guildModmail } = require('./modmail-commands');
 
@@ -143,9 +151,76 @@ if (process.env.MONGODB_URI) {
 }
 
 const { openDatabase } = require('./database');
-const database = openDatabase();
+const { createInviteTracker } = require('./invites');
+const { evaluateWave, createAntiRaidController } = require('./anti-raid');
+const {
+    createWindowTracker,
+    isProtectedChannel,
+    hasModRole,
+    removableRoles,
+    createSuspensionStore
+} = require('./anti-nuke');
+const { createSentinel, DEFAULT_SENTINEL } = require('./sentinel');
+const { DEFAULT_INTEGRITY, diffAddedPerms, diffEveryoneOverwrite, diffGuildSettings, matchWebhookCreateEntry } = require('./vanguard-integrity');
+const { createVelocityTracker, DEFAULT_VELOCITY } = require('./warden-velocity');
+const { renderAvatarBackdrop } = require('./avatar-card');
+const { createBannerManager, bannerExtFromAttachment, MAX_BANNER_BYTES } = require('./security-banner');
+const {
+    MAX_PENDING_PER_GUILD,
+    OVERDUE_GRACE_MS,
+    SWEEP_INTERVAL_MS,
+    parseScheduleTime,
+    extractScheduleFlag,
+    saveScheduledFiles,
+    loadScheduledFiles,
+    deleteScheduledFiles,
+    createScheduledStore
+} = require('./scheduled-messages');
+const antiNukeTracker = createWindowTracker();
+const antiNukeStore = createSuspensionStore(() => database);
+const scheduledStore = createScheduledStore(() => database);
+const SCHEDULED_DIR = require('node:path').join(process.env.OKITE_DATA_DIR || require('node:path').join(__dirname, 'data'), 'scheduled');
+const sentinelTracker = createSentinel();
+const velocityTracker = createVelocityTracker();
+const bannerManager = createBannerManager({
+    dataDir: process.env.OKITE_DATA_DIR || require('node:path').join(__dirname, 'data'),
+    defaultDir: require('node:path').join(__dirname, 'banners')
+});
 
-const rules = require('./rules.json')
+async function resolveBanner(guildId, layer = null) {
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guildId).catch(() => null) : config;
+    const hit = bannerManager.resolve(guildId, layer, cfg?.serverBannerFile || null);
+    if (!hit) return null;
+    return { ...hit, file: () => new AttachmentBuilder(hit.path, { name: hit.name }) };
+}
+
+function addBannerBlock(container, banner) {
+    if (!banner) return container;
+    container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(banner.url)));
+    container.addSeparatorComponents(divider());
+    return container;
+}
+const PROXY_MOD_COMMANDS = ['ban', 'softban', 'kick', 'unban', 'massban', 'role'];
+const DESTRUCTIVE_FLAGS = [
+    PermissionFlagsBits.Administrator,
+    PermissionFlagsBits.BanMembers,
+    PermissionFlagsBits.KickMembers,
+    PermissionFlagsBits.ManageChannels,
+    PermissionFlagsBits.ManageRoles,
+    PermissionFlagsBits.ManageGuild
+];
+const { banLogRef, updateBanLog } = require('./ban-log');
+const { archiveCard, archiveEdit, archivePromptPing, archiveWarning } = require('./archive-card');
+const database = openDatabase();
+const inviteTracker = createInviteTracker({ getDatabase: () => database });
+const antiRaid = createAntiRaidController({ getDatabase: () => database });
+const antiRaidRunning = new Set();
+
+const rules = require('./rules.json');
+const {
+    MAX_RULE_CONFIG_BYTES, validateRule, importRules, exportRules, effectiveRules, exactRuleId, ruleRevision, buildRuleModal,
+    groupRulesForChannel, publishRuleGroups, rulePost
+} = require('./rule-config');
 const fs = require('fs');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const inlineInteraction = new AsyncLocalStorage();
@@ -198,6 +273,7 @@ let config = require('./config.json');
 
 const nodePath = require('path');
 const DATA_DIR = process.env.OKITE_DATA_DIR || nodePath.join(__dirname, 'data');
+const welcomeBannerStore = createWelcomeBannerStore({ dataDir: DATA_DIR });
 const SPOOL_FILE = nodePath.join(DATA_DIR, 'spool.json');
 const STATE_FILE = nodePath.join(DATA_DIR, 'state.json');
 
@@ -251,8 +327,12 @@ const LOG_KINDS = {
     citation: 'citationChannelId',
     purge: 'purgeChannelId',
     moderation: 'moderationChannelId',
+    security: 'securityChannelId',
+    blackbox: 'blackboxChannelId',
+    honeypot: 'honeypotLogChannelId',
     messages: 'messagesChannelId',
     members: 'membersChannelId',
+    invites: 'inviteLogChannelId',
     voice: 'voiceChannelId',
     server: 'serverChannelId'
 };
@@ -269,7 +349,15 @@ async function getCachedGuildConfig(guildId) {
 }
 
 function logDestination(kind, guildConfig) {
-    const types = kind === 'purge' ? ['purge', 'messages', 'general'] : [kind, 'general'];
+    if (kind === 'blackbox') {
+        const key = LOG_KINDS.blackbox;
+        return { id: guildConfig?.[key] || config[key] || null, type: 'blackbox' };
+    }
+    const types = kind === 'purge' ? ['purge', 'messages', 'general']
+        : kind === 'invites' ? ['invites', 'members', 'general']
+        : kind === 'security' ? ['security', 'moderation', 'general']
+        : kind === 'honeypot' ? ['honeypot', 'security', 'moderation', 'general']
+        : [kind, 'general'];
     for (const type of types) {
         const key = LOG_KINDS[type];
         const id = guildConfig?.[key] || config[key] || (type === 'general' && process.env.LOG_CHANNEL_ID);
@@ -283,6 +371,7 @@ async function getLogChannel(guild, kind = 'general') {
     const { id } = logDestination(kind, guildConfig);
     const writable = (c) => c && c.isTextBased?.() && typeof c.send === 'function';
     let logChannel = id ? guild.channels.cache.get(id) : null;
+    if (kind === 'blackbox') return writable(logChannel) ? logChannel : null;
     if (!writable(logChannel)) {
         logChannel = guild.channels.cache.find(c => writable(c) && (c.name === 'logs' || c.name === 'mod-logs'));
     }
@@ -290,7 +379,7 @@ async function getLogChannel(guild, kind = 'general') {
 }
 
 function logInBackground(guild, payload) {
-    sendLog(guild, payload).catch(err => console.error('log write error:', err));
+    return sendLog(guild, payload).catch(err => console.error('log write error:', err));
 }
 
 const actionScope = new AsyncLocalStorage();
@@ -301,11 +390,12 @@ const markActed = () => {
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 const QUIPS = {
-    okite: ['no', 'i love myself', 'nice try.', 'don\'t you dare.', 'touch me and you\'re dead.', 'die'],
-    self: ['are you okay', 'go sleep', 'therapy\'s cheaper', 'we\'ve talked about this.'],
-    outranked: ['know your place, peasant.', 'step aside, intern', 'you? really?', 'too bad', 'embarrassing.'],
-    owner: ['i need this job.', 'absolutely not.', 'i like my role where it is', 'kneel.'],
-    aboveOkite: ['move my role up', 'give me a ladder', 'i\'m not paid enough for that']
+    okite: ['no', 'i love myself', 'nice try.', 'don\'t you dare.', 'touch me and you\'re dead.', 'die', 'cute.', 'i\'d log your obituary', 'touch me and i\'ll frame you.', 'i\'m pressing charges'],
+    self: ['are you okay', 'go sleep', 'therapy\'s cheaper', 'we\'ve talked about this.', 'log off bro', 'grass. now.', 'do it yourself', 'pathetic.', 'cry to modmail.', 'do the server a favour'],
+    outranked: ['know your place, peasant.', 'step aside, intern', 'you? really?', 'too bad', 'embarrassing.', 'ambitious', 'humbling, isn\'t it?', 'big talk for zero clearance', 'random kid'],
+    owner: ['i need this job.', 'absolutely not.', 'i like my role where it is', 'kneel.', 'i\'m telling.', 'i\'m screenshotting this.', 'wrong throne.', 'random kid'],
+    aboveOkite: ['move my role up', 'give me a ladder', 'i\'m not paid enough for that', 'out of my league', 'fix the hierarchy, genius.', 'bring backup', 'my hands are tied'],
+    blacklist: ['too much larp', 'uninvited.', 'try another server', 'no.', 'don\'t bother', 'wrong link', 'not happening', 'misclick?', 'unbearable', 'too annoying', 'take the hint']
 };
 const selfReply = () => pick(QUIPS.okite);
 
@@ -327,12 +417,13 @@ async function outranked(interaction, userId) {
 }
 
 const sentenceCase = (text) => (text ? (text.charAt(0).toUpperCase() + text.slice(1)).replace(/\bids\b/gi, 'IDs').replace(/\bid\b/gi, 'ID') : text);
-const AVATAR_FIELDS = ['user', 'author', 'cited user', 'target', 'replied to'];
+const AVATAR_FIELDS = ['user', 'author', 'cited user', 'target', 'replied to', 'creator'];
 
 const cut = (text, n) => (text.length > n ? text.slice(0, n - 1) + '…' : text);
 
-function codeBlock(text, lang = '') {
-    return [`\`\`\`${lang}`, ...text.replace(/```/g, '`\u200b``').split('\n'), '```'].map(l => `> ${l}`).join('\n');
+function codeBlock(text, lang = '', quoted = true) {
+    const block = `\`\`\`${lang}\n${text.replace(/```/g, '`\u200b``')}\n\`\`\``;
+    return quoted ? quoteBlock(block) : block;
 }
 
 const ANSI_RED = '\u001b[0;31m';
@@ -476,11 +567,54 @@ const asMessage = ({ total, ...payload }) => payload;
 const MESSAGE_TEXT_BUDGET = 3800;
 const PLACEHOLDER_REASONS = new Set(['not specified', 'no reason given', 'banned (no reason given)']);
 
-function renderLogContainer({ title, color = COLORS.info, description, fields = [], transcriptNames = [], media = [], attached = [], icon, plainTitle = false, banner, spoiler = true }) {
+const logIcons = {
+    'member joined': 'member_join', 'member left': 'member_leave', 'member updated': 'member_edit',
+    'member kicked': 'kick', 'member muted': 'mute', 'member timed out': 'mute', 'member unmuted': 'unmute',
+    'timeout removed': 'unmute', 'member unbanned': 'unban', 'member softbanned': 'softban',
+    'urgent ban': 'urgent_ban', 'mute expired': 'expired', 'ban expired': 'expired',
+    'infraction edit': 'infraction_edit', 'infraction void': 'infraction_void', 'infraction restore': 'restore',
+    'rule citation': 'citation', 'ban transcript': 'transcript', 'honeypot triggered': 'honeypot',
+    'message deleted': 'message_delete', 'message edited': 'message_edit', 'messages deleted': 'bulk_delete',
+    'voice join': 'voice_join', 'voice leave': 'voice_leave', 'voice move': 'voice_move',
+    'voice members moved': 'voice_transfer', 'message forwarded by okite': 'forward', 'message sent by okite': 'send',
+    'invite created': 'invite_add', 'invite revoked': 'invite_revoked', 'invite expired': 'invite_revoked',
+    'anti-raid triggered': 'antiraid', 'anti-raid lifted': 'restore', 'anti-raid wave unbanned': 'unban'
+};
+
+function logIcon(title, fields) {
+    const name = title.split(':')[0].toLowerCase().replace(/ \(while offline\)$/, '');
+    if (name === 'member banned') {
+        const duration = fields.find(f => f.name === 'duration')?.value;
+        return duration && !/^perm/i.test(duration) ? 'ban' : 'permaban';
+    }
+    if (name.includes('avatar')) return 'avatar';
+    if (name.startsWith('compromised account') || name.startsWith('triggered watchdog')) return 'watchdog';
+    if (name.startsWith('triggered warden')) return 'warden';
+    if (name.startsWith('triggered sentinel')) return 'sentinel';
+    if (name.startsWith('triggered vanguard')) return 'vanguard';
+    if (name.startsWith('triggered honeypot')) return 'honeypot';
+    if (name.startsWith('obliteration')) return name.endsWith('stopped') ? 'stopped' : 'obliterate';
+    if (name.includes('history viewed')) return 'history';
+    if (name.includes('purge')) return name.includes('filtered') ? 'filtered_purge' : 'purge';
+    if (name.includes('infraction #')) return name.endsWith('deleted') ? 'infraction_delete' : name.endsWith('added') ? 'infraction_add' : 'archive';
+    return logIcons[name] || 'log';
+}
+
+function logIdentity(value) {
+    const match = String(value).match(/^<@!?(\d+)>(?: \(`([^`]+)` \/ \d+\))?$/);
+    if (!match) return value;
+    const [, id, username] = match;
+    return cardUser(client.users.cache.get(id) ?? { id, username }, id);
+}
+
+function renderLogContainer({ title, description, fields = [], transcriptNames = [], media = [], attached = [], icon, spoiler = true, deletion = false, comparison }) {
     const valid = fields.filter(f => f && f.value !== undefined && f.value !== null && f.value !== '');
     const isMain = (f) => !f.plain && (f.code || (String(f.name).toLowerCase() === 'reason' && !PLACEHOLDER_REASONS.has(String(f.value).toLowerCase())));
     const isShort = (f) => !isMain(f) && !f.section && (f.inline || (String(f.value).length <= 70 && !String(f.value).includes('\n')));
-    const quoted = valid.filter(isShort).map(f => `> **${sentenceCase(String(f.name))}:** ${prettyTimes(String(f.value).slice(0, 300))}${f.detail ? `\n${String(f.detail).slice(0, 900).split('\n').map(l => `> ${l}`).join('\n')}` : ''}`);
+    const quoted = valid.filter(f => isShort(f) && !(deletion && f.name === 'message id')).map(f => {
+        const value = logIdentity(String(f.value).slice(0, 300));
+        return quoteBlock(`${sentenceCase(String(f.name))}: ${prettyTimes(value)}${f.detail ? `\n${String(f.detail).slice(0, 900)}` : ''}`);
+    });
     const sections = valid.filter(f => !isShort(f)).map(f => ({ label: sentenceCase(String(f.name)), value: String(f.value), code: isMain(f), quote: !!f.quote, paint: f.paint, plain: !!f.plain }));
 
     const person = valid.find(f => AVATAR_FIELDS.includes(String(f.name).toLowerCase()) && /<@!?(\d+)>/.test(String(f.value)));
@@ -492,14 +626,22 @@ function renderLogContainer({ title, color = COLORS.info, description, fields = 
     if (mod) {
         const modId = String(mod.value).match(/<@!?(\d+)>/)[1];
         const name = client.users.cache.get(modId)?.username ?? String(mod.value).match(/\(`([^`]+)`/)?.[1];
-        by = `Performed by ${name ?? modId} / `;
+        by = `Performed by ${plainText(name ?? modId)} | `;
     }
     const footer = `-# ${by}<t:${Math.floor(Date.now() / 1000)}:f>`;
 
-    const head = [plainTitle ? title.slice(0, 200) : `## ${sentenceCase(title).slice(0, 200)}`, description, quoted.join('\n')].filter(Boolean).join('\n');
-    const render = (sec) => (sec.code ? `${sec.plain ? sec.label : `**${sec.label}**`}\n${sec.paint ? codeBlock(sec.paint(sec.text), 'ansi') : codeBlock(sec.text)}` : `${sec.plain ? sec.label : `**${sec.label}**`}\n${sec.quote ? sec.text.split('\n').map(l => `> ${l}`).join('\n') : sec.text}`);
+    const glyph = logIcon(title, valid);
+    const heading = eventTitle(glyph, title.slice(0, 200).replace(/display-name/g, 'display name').replace(/(^|[\s:])([a-z])/g, (_, space, letter) => space + letter.toUpperCase()));
+    const head = [description, ...quoted].filter(Boolean).join('\n');
+    const render = (sec) => {
+        const label = sec.label;
+        const body = sec.code ? (sec.paint ? codeBlock(sec.paint(sec.text), 'ansi', false) : codeBlock(sec.text, '', false))
+            : sec.quote ? sec.text.split('\n').map(l => `> ${l}`).join('\n') : sec.text;
+        if ((deletion && label === 'Content') || (glyph === 'watchdog' && label === 'Message')) return body;
+        return `${label}\n${body}`;
+    };
     const parts = sections.map(sec => ({ ...sec, text: sec.value }));
-    const total = (h) => h.length + footer.length + parts.reduce((n, p) => n + render(p).length, 0);
+    const total = (h) => heading.length + h.length + footer.length + parts.reduce((n, p) => n + render(p).length, 0);
     let headText = head;
     for (let guard = 0; total(headText) > MESSAGE_TEXT_BUDGET && guard < 40; guard++) {
         const longest = parts.reduce((best, p) => (!best || p.text.length > best.text.length ? p : best), null);
@@ -507,18 +649,23 @@ function renderLogContainer({ title, color = COLORS.info, description, fields = 
         else headText = cut(headText, Math.max(300, headText.length - (total(headText) - MESSAGE_TEXT_BUDGET) - 2));
     }
 
-    const base = new ContainerBuilder().setAccentColor(color);
-    if (banner) base.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(String(banner))));
-    const container = containerHeader(base, headText, avatar);
+    const container = new ContainerBuilder().addTextDisplayComponents(textBlock(heading));
+    if (headText) {
+        container.addSeparatorComponents(divider());
+        containerHeader(container, headText, comparison ? null : avatar);
+    }
+    if (comparison) container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(comparison).setDescription('Previous avatar → current avatar')));
     for (const part of parts) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(render(part)));
-    if (media.length || attached.length) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('**Preview**'));
+    if (media.length || (attached.length && glyph !== 'avatar')) container.addSeparatorComponents(divider());
     if (media.length) container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(...media.slice(0, 10).map(m => { const item = new MediaGalleryItemBuilder().setURL(String(m.url ?? m)).setSpoiler(spoiler); const alt = String(m.description || '').slice(0, 1000); return alt ? item.setDescription(alt) : item; })));
     const cards = [...attached, ...transcriptNames];
     if (cards.length) {
-        if (!(media.length || attached.length)) container.addSeparatorComponents(divider());
+        if (!(media.length || attached.length) && glyph !== 'transcript') container.addSeparatorComponents(divider());
         container.addFileComponents(...cards.map(name => new FileBuilder().setURL(`attachment://${name}`)));
     }
-    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(footer));
+    container.addSeparatorComponents(divider());
+    if (deletion) container.addTextDisplayComponents(textBlock(`-# Message ID: ${valid.find(f => f.name === 'message id').value}`));
+    container.addTextDisplayComponents(textBlock(footer));
     return container;
 }
 
@@ -550,6 +697,7 @@ async function sendLog(guild, entry) {
     });
     if (!logChannel) return true;
 
+    await loadPictureEmojis();
     const fields = entry.fields || [];
     const jump = fields.find(f => String(f?.name).toLowerCase() === 'jump' && /^https?:\/\//.test(String(f.value)));
     const uploads = entry.uploads || [];
@@ -561,28 +709,46 @@ async function sendLog(guild, entry) {
         attached: uploads.filter(u => !u.image).map(u => u.name),
         transcriptNames: []
     };
-    const buttons = logButtons(fields, jump?.value, entry.buttons ?? []);
+    const buttons = /^ban transcript:/i.test(entry.title) ? null : logButtons(fields, jump?.value, entry.buttons ?? []);
     const transcript = file ? [
         new AttachmentBuilder(Buffer.from(file.content, 'utf8'), { name: file.name }),
-        new AttachmentBuilder(Buffer.from(markdownTranscript({ ...entry, file }), 'utf8'), { name: file.name.replace(/\.txt$/i, '') + '.md' })
+        ...(/^(ban transcript|obliteration)/i.test(entry.title) ? [] : [new AttachmentBuilder(Buffer.from(markdownTranscript({ ...entry, file }), 'utf8'), { name: file.name.replace(/\.txt$/i, '') + '.md' })])
     ] : [];
     shown.transcriptNames = transcript.map(t => t.name);
     const uploaded = uploads.map(u => new AttachmentBuilder(u.buffer, { name: u.name }));
     const person = fields.find(f => f && AVATAR_FIELDS.includes(String(f.name).toLowerCase()) && /<@!?(\d+)>/.test(String(f.value)));
     const personId = person && String(person.value).match(/<@!?(\d+)>/)[1];
     const avatarUrl = entry.icon || (personId && client.users.cache.get(personId)?.displayAvatarURL?.({ size: 256 }));
-    const avatar = avatarUrl && !String(avatarUrl).startsWith('attachment://') ? await keepPicture(avatarUrl, 'avatar') : null;
+    const avatarChange = /avatar (changed|removed)$/i.test(entry.title);
+    if (avatarChange) {
+        shown.attached = uploads.map(u => u.name);
+        shown.media = [];
+        if (uploads.length === 2) {
+            try {
+                const strip = avatarStrip(uploads[0].buffer, uploads[1].buffer);
+                if (strip) {
+                    shown.comparison = 'attachment://comparison.png';
+                    uploaded.push(new AttachmentBuilder(strip, { name: 'comparison.png' }));
+                }
+            } catch (err) { console.error('avatar comparison error:', err.message); }
+        }
+    }
+    const avatar = !avatarChange && avatarUrl && !String(avatarUrl).startsWith('attachment://') ? await keepPicture(avatarUrl, 'avatar') : null;
     if (avatar) {
         shown.icon = `attachment://${avatar.name}`;
         uploaded.push(new AttachmentBuilder(avatar.buffer, { name: avatar.name }));
     }
-    const files = [...uploaded, ...transcript];
+    const banner = entry.bannerLayer ? await resolveBanner(guild.id, entry.bannerLayer) : null;
+    const files = [...uploaded, ...transcript, ...(banner ? [banner.file()] : [])];
     const useContainer = USE_CONTAINERS && entry.embed !== true;
     const pingRole = entry.pingRole || null;
     const mentions = pingRole ? { parse: [], roles: [pingRole] } : { parse: [] };
     let payload;
     if (useContainer) {
-        payload = { flags: MessageFlags.IsComponentsV2, components: [...(pingRole ? [textBlock(`<@&${pingRole}>`)] : []), renderLogContainer(shown), ...(buttons ? [buttons] : [])], allowedMentions: mentions };
+        const card = renderLogContainer(shown);
+        if (banner) card.spliceComponents(0, 0, new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(banner.url)), divider());
+        if (buttons) card.addActionRowComponents(buttons);
+        payload = { flags: MessageFlags.IsComponentsV2, components: [...(pingRole ? [textBlock(`<@&${pingRole}>`)] : []), card], allowedMentions: mentions };
     } else {
         payload = { ...(pingRole ? { content: `<@&${pingRole}>` } : {}), embeds: [renderLogEmbed(shown)], allowedMentions: mentions };
         if (buttons) payload.components = [buttons];
@@ -597,7 +763,7 @@ async function sendLog(guild, entry) {
         const fallback = { ...(pingRole ? { content: `<@&${pingRole}>` } : {}), embeds: [renderLogEmbed(shown)], allowedMentions: mentions, ...(buttons ? { components: [buttons] } : {}), ...(files.length ? { files } : {}) };
         sent = await logChannel.send(fallback).catch(err => { console.error('log send error (embed fallback):', err.message); return null; });
     }
-    return !!sent;
+    return sent || false;
 }
 
 const fetchAttachment = (url, options = {}) => {
@@ -606,7 +772,26 @@ const fetchAttachment = (url, options = {}) => {
     return fetch(url, options);
 };
 
-const { picture: keepPicture, warm: warmAvatars } = require('./avatar-cache').createAvatarCache(fetchAttachment);
+async function readConfigAttachment(file, maxBytes) {
+    const tooLarge = `JSON file is too large (max ${maxBytes / 1024} KB).`;
+    if (file.size > maxBytes) return { error: tooLarge };
+    try {
+        const res = await fetchAttachment(file.url, { signal: AbortSignal.timeout(10000), redirect: 'error' });
+        if (!res.ok || !res.body) return { error: 'could not download the JSON file.' };
+        const chunks = [];
+        let bytes = 0;
+        for await (const chunk of res.body) {
+            bytes += chunk.byteLength;
+            if (bytes > maxBytes) return { error: tooLarge };
+            chunks.push(chunk);
+        }
+        return { text: Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '') };
+    } catch {
+        return { error: 'could not download the JSON file.' };
+    }
+}
+
+const { picture: keepPicture, warm: warmAvatars } = require('./avatar-cache').createAvatarCache(fetchAttachment, { dir: require('node:path').join(__dirname, 'data', 'avatars') });
 
 const CDN_FILE_LINK = /https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/attachments\/\d+\/\d+\/[^\s<>()[\]]+/gi;
 async function keepLinkedFiles(text, budget) {
@@ -788,16 +973,37 @@ function ruleCitationChoices(rules) {
     return [...choices.values()];
 }
 
+function resolveRuleMatch(all, input) {
+    const raw = String(input ?? '').trim();
+    const hasMatch = /^has:([\s\S]*)$/i.exec(raw);
+    if (hasMatch) {
+        const query = hasMatch[1].trim().replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+        if (!query) return { error: 'give a keyword after `has:` (e.g. `has:piracy` or `has:"ai slop"`).' };
+        if (Buffer.byteLength(query) > RULE_SEARCH_MAX_BYTES) return { error: 'search phrase is too long. use a shorter word or phrase.' };
+        const needle = query.toLowerCase();
+        const matches = all.filter(rule => [rule.label, rule.desc, rule.text].some(value => value?.toLowerCase().includes(needle)));
+        if (!matches.length) return { error: `no rules match **${plainText(query)}**.` };
+        if (matches.length > 1) {
+            const shown = matches.slice(0, 8).map(r => `\`${r.id}\` (${plainText(clip(r.label || r.id, 30))})`).join(', ');
+            return { error: `multiple rules match **${plainText(query)}**: ${shown}${matches.length > 8 ? ` (+${matches.length - 8} more)` : ''}. specify one ID.` };
+        }
+        return { rule: matches[0] };
+    }
+    return matchRule(all, raw);
+}
+
 async function resolveRuleFields(guildId, ruleInput, reasonText) {
     const reason = reasonText?.trim() || 'not specified';
     if (ruleInput?.toLowerCase() === 'custom' && !reasonText?.trim()) return { error: 'give a reason when citing a custom rule.' };
     if (!ruleInput && (await getAutoPurge(guildId)).requireRule) {
-        return { error: 'rule required. specify a rule ID or `custom` + reason.' };
+        return { error: 'rule required. specify a rule ID, `has:<keyword>`, or `custom` + reason.' };
     }
     if (!ruleInput || ruleInput.toLowerCase() === 'custom') return { ruleId: null, snapshot: reason, reasonColumn: null, reason };
     const all = await getServerRules(guildId);
-    const { rule } = matchRule(all, ruleInput);
-    if (!rule) return { error: `rule \`${ruleInput}\` not found. use \`custom\` or one of: ${all.map(r => `\`${r.id}\``).join(', ')}` };
+    const matched = resolveRuleMatch(all, ruleInput);
+    if (matched.error) return { error: matched.error };
+    const { rule } = matched;
+    if (!rule) return { error: `rule \`${ruleInput}\` not found. use \`custom\`, \`has:<keyword>\`, or one of: ${all.map(r => `\`${r.id}\``).join(', ')}` };
     return { ruleId: rule.id, snapshot: rule.text || rule.desc || rule.label, reasonColumn: reason, reason };
 }
 
@@ -899,6 +1105,25 @@ async function userNames(guild, ids) {
     return names;
 }
 
+function eventTitle(name, title) {
+    const emoji = client.application?.emojis.cache.find(e => e.name === name);
+    return emoji ? `${emoji} ${title}` : title;
+}
+
+function infractionIcon(row) {
+    if (row.status === 'voided') return 'infraction_void';
+    if (row.action_type === 'ban') {
+        if ([row.reason, row.rule_text_snapshot].some(t => t?.endsWith('(urgent: messages deleted immediately, nothing saved)'))) return 'urgent_ban';
+        return row.expires_at || (row.duration && !/^perm/i.test(row.duration)) ? 'ban' : 'permaban';
+    }
+    if (row.action_type === 'lookup') return 'citation';
+    return ['mute', 'kick', 'softban'].includes(row.action_type) ? row.action_type : 'infraction_add';
+}
+
+function cardUser(user, id = user.id) {
+    return `<@${id}> (${user?.username && user.username !== id ? `${plainText(user.username)} / ` : ''}\`${id}\`)`;
+}
+
 function caseLine(r, labels, { target = false, moderator = false, names = {} } = {}) {
     const type = INFRACTION_TYPES[r.action_type] || 'warn';
     const custom = !r.rule_id || r.rule_id === 'custom';
@@ -958,17 +1183,29 @@ const ruleName = (id) => {
     const m = String(id).match(/^r(\d+)(?:_(\d+))?$/i);
     return m ? `rule ${m[1]}${m[2] ? `.${m[2]}` : ''}` : `rule ${id}`;
 };
-function infractionEntry(row, labels = {}, { showTarget = false } = {}) {
+function infractionEntry(row, labels, targetName) {
     const custom = !row.rule_id || row.rule_id === 'custom';
     const text = custom
         ? row.rule_text_snapshot
         : (row.reason && row.reason !== 'not specified' ? row.reason : stripRulePrefix(labels[row.rule_id]) || row.rule_text_snapshot);
     const type = INFRACTION_TYPES[row.action_type] || 'warn';
-    const target = showTarget ? ` - <@${row.target_user_id}>` : '';
-    const voided = row.status === 'voided' ? ' `VOIDED`' : '';
-    const head = `**#${row.case_number}** [<t:${unixTs(row.created_at)}:d>] **${type.toUpperCase()}** - ${compactDuration(row.duration)}${voided}${target}`;
-    const reason = plainText(String(text || 'not specified').replace(/\s+/g, ' ').trim());
-    return { text: `${head}\n${custom ? reason : `${ruleName(row.rule_id)} - ${reason}`}`, number: row.case_number };
+    const duration = row.duration || ['ban', 'mute'].includes(type) ? compactDuration(row.duration) : '';
+    const action = duration ? `${duration} ${type}` : type === 'warn' ? 'Warning' : sentenceCase(type);
+    const status = row.status === 'voided' ? `~~${action}~~` : action;
+    const reason = clip(String(text || 'not specified').replace(/\s+/g, ' ').trim(), 120);
+    const detail = `${custom ? '' : `${ruleName(row.rule_id)}: `}${reason}`;
+    const head = `\\> \`#${row.case_number}\` ${status}${targetName ? ` ${targetName}` : ''} - <t:${unixTs(row.created_at)}:R>`;
+    const iconName = infractionIcon(row);
+    const icon = client.application?.emojis.cache.find(e => e.name === iconName);
+    return {
+        text: `${head}\n> ${plainText(detail)}`,
+        option: {
+            label: `#${row.case_number} ${action}${row.status === 'voided' ? ' (voided)' : ''}`,
+            value: String(row.case_number),
+            description: clip(detail, 90),
+            ...(icon ? { emoji: { id: icon.id } } : {})
+        }
+    };
 }
 
 function paginateEntries(entries, perPage = ENTRIES_PER_PAGE) {
@@ -986,11 +1223,6 @@ function paginateEntries(entries, perPage = ENTRIES_PER_PAGE) {
     }
     if (current.length) pages.push(current);
     return pages;
-}
-
-function infractionSummary(total, sum, issued = false) {
-    const counts = `**${total}** ${issued ? 'issued' : 'net'} / **${sum.active}** active / **${sum.voided}** voided`;
-    return sum.last ? `${counts}\n-# last <t:${unixTs(sum.last.at)}:R> (#${sum.last.number})` : counts;
 }
 
 function addEntries(container, entries, { buttons = false } = {}) {
@@ -1059,32 +1291,86 @@ function paginateBlocks(blocks) {
     return pages;
 }
 
-async function editInfractionReason(interaction, id, reason) {
+const { applyEdit, editArgs, canEditDuration, reasonKey, editing: editingInfractions } = require('./infraction-edit');
+
+function infractionAddedLog({ caseNumber, moderator, target, ruleId, ruleText, reason, modNote, durationLabel = 'Permanent', parent = null, jumpUrl = null }) {
+    const hasRule = Boolean(ruleId && ruleId !== 'custom');
+    const fields = [
+        { name: 'moderator', value: who(moderator), inline: true },
+        { name: 'user', value: who(target), inline: true },
+        { name: 'rule', value: hasRule ? `\`${ruleId}\`` : 'custom', inline: true },
+        { name: 'rule-text', value: hasRule ? quotedRuleText(ruleText, 1000) : '' },
+        { name: 'reason', value: clip(reason) },
+        { name: 'mod note', value: modNote ?? '' },
+        { name: 'duration', value: durationLabel, inline: true }
+    ];
+    if (parent) {
+        fields.push(
+            { name: 'channel', value: `<#${parent.channelId}>`, inline: true },
+            { name: 'sent at', value: parent.createdAt.toISOString(), inline: true },
+            { name: 'message id', value: parent.id, inline: true },
+            { name: 'cited message', value: clip(parent.content) || '*(no text)*' },
+            { name: 'files (not saved)', value: Array.from(parent.attachments.values()).map(describeAttachment).join('\n') },
+            { name: 'jump', value: parent.url }
+        );
+    } else if (jumpUrl) {
+        fields.push({ name: 'jump', value: jumpUrl });
+    }
+    return { title: `infraction #${caseNumber} added`, kind: 'moderation', color: COLORS.danger, fields };
+}
+
+async function editInfraction(interaction, id, { reason, duration: durationInput, silent, rule: ruleInput }) {
     const row = await getInfraction(interaction.guildId, id);
     if (!row) return interaction.editReply(`infraction #${id} not found.`);
     const blocked = await infractionGuard(interaction, row);
     if (blocked) return interaction.editReply(blocked);
 
-    const ruleAligned = row.rule_id && row.rule_id !== 'custom';
-    let { error } = await database.from('infractions').update(ruleAligned ? { reason } : { rule_text_snapshot: reason }).eq('id', row.id);
-    if (ruleAligned && isMissingColumn(error)) {
-        ({ error } = await database.from('infractions').update({ rule_text_snapshot: reason }).eq('id', row.id));
+    const duration = durationInput && parseDuration(durationInput);
+    if (durationInput && !duration) return interaction.editReply(BAD_DURATION);
+    let rule;
+    if (ruleInput?.trim()) {
+        const input = ruleInput.trim();
+        if (/^(none|custom)$/i.test(input)) rule = null;
+        else {
+            const matched = resolveRuleMatch(await getServerRules(interaction.guildId), input);
+            if (matched.error) return interaction.editReply(matched.error);
+            rule = matched.rule;
+            if (!rule) return interaction.editReply('rule not found. use a rule ID, `has:<keyword>`, or `none` to remove it.');
+        }
     }
-    if (error) {
-        console.error('infraction edit error:', error);
-        return interaction.editReply('failed to edit the infraction.');
-    }
+    const { data, changes, error } = await applyEdit(database, interaction, row, reason?.trim(), duration, MAX_TIMEOUT_MS, rule);
+    if (error) return interaction.editReply(error);
+    const before = row[reasonKey(row)] || 'not specified';
+    const after = data[reasonKey(data)] || 'not specified';
+    const ruleChange = 'rule_id' in changes ? `${row.rule_id || 'none'} → ${data.rule_id || 'none'}`
+        : data.rule_id && 'rule_text_snapshot' in changes ? `${data.rule_id} (text refreshed)` : '';
+    const changedDuration = 'duration' in changes;
+    const transition = changedDuration ? `${row.duration || 'Permanent'} → ${duration.label}` : '';
+    const expires = changedDuration && data.expires_at ? `<t:${unixTs(data.expires_at)}:f>` : '';
     logInBackground(interaction.guild, {
-        title: `infraction #${id} edited`,
-        kind: 'citation',
+        title: `Infraction Edit: ${id}`,
+        kind: 'moderation',
         fields: [
             { name: 'moderator', value: who(interaction.user), inline: true },
             { name: 'user', value: `<@${row.target_user_id}>`, inline: true },
-            { name: 'before', value: clip(ruleAligned ? (row.reason || 'not specified') : row.rule_text_snapshot) },
-            { name: 'after', value: clip(reason) }
+            { name: 'rule', value: ruleChange },
+            { name: 'duration', value: transition },
+            { name: 'expires', value: expires },
+            ...(before !== after ? [
+                { name: 'before', value: clip(before) },
+                { name: 'after', value: clip(after) }
+            ] : [])
         ]
     });
-    return interaction.editReply(`infraction **#${id}** updated.`);
+    let dm = 'off';
+    if (changedDuration && row.action_type !== 'manual' && !silent) {
+        const user = await client.users.fetch(row.target_user_id).catch(() => null);
+        dm = user ? await dmUser({
+            guild: interaction.guild, user, moderator: interaction.user, action: row.action_type,
+            reason: after, duration: { label: transition }, infraction: data, update: true, expires
+        }).catch(() => 'failed') : 'failed';
+    }
+    return interaction.editReply(`infraction **#${id}** updated.${ruleChange ? ` rule: ${ruleChange}.` : ''}${transition ? ` ${transition}.` : ''}${expires ? ` expires ${expires}.` : ''}${dmNote(dm)}`);
 }
 
 async function deleteInfraction(interaction, id) {
@@ -1107,25 +1393,15 @@ async function deleteInfraction(interaction, id) {
         components: [buttons],
         allowedMentions: { parse: [] }
     });
-    const decision = await new Promise(resolve => {
-        const typed = interaction.channel.createMessageCollector({ filter: m => m.author.id === interaction.user.id && /^(y|yes|n|no)$/i.test(m.content.trim()), max: 1, time: 30000 });
-        const pressed = asked.createMessageComponentCollector({ filter: i => i.user.id === interaction.user.id, max: 1, time: 30000 });
-        const settle = (value) => {
-            resolve(value);
-            typed.stop('decided');
-            pressed.stop('decided');
-        };
-        pressed.on('collect', i => settle({ yes: i.customId === 'infdel_confirm', component: i }));
-        typed.on('collect', m => settle({ yes: /^y/i.test(m.content.trim()), component: null }));
-        pressed.on('end', (_, reason) => { if (reason === 'time') settle(null); });
-    });
+    const decision = await scopedPurge.confirm(interaction, asked, 'infdel_confirm', 30000);
     const finish = (content) => (decision?.component ? decision.component.update({ content, components: [] }) : interaction.editReply({ content, components: [] }));
+    if (decision?.busy) return finish('another confirmation is pending in this channel.');
     if (!decision || !decision.yes) return finish(decision ? 'cancelled.' : 'confirmation timed out, nothing deleted.');
     await finish('deleting…');
 
     const logged = await sendLog(guild, {
         title: `infraction #${id} deleted`,
-        kind: 'citation',
+        kind: 'moderation',
         color: COLORS.danger,
         fields: [
             { name: 'moderator', value: who(interaction.user), inline: true },
@@ -1170,8 +1446,8 @@ async function setInfractionVoid(interaction, id, voiding, reason) {
         return interaction.editReply(`failed to ${voiding ? 'void' : 'restore'} the infraction.`);
     }
     logInBackground(interaction.guild, {
-        title: `infraction #${id} ${voiding ? 'voided' : 'restored'}`,
-        kind: 'citation',
+        title: `Infraction ${voiding ? 'Void' : 'Restore'}: ${id}`,
+        kind: 'moderation',
         color: voiding ? COLORS.muted : COLORS.good,
         fields: [
             { name: 'moderator', value: who(interaction.user), inline: true },
@@ -1270,8 +1546,8 @@ async function setUserDms(guildId, patch) {
 }
 
 const describeUserDms = (settings) => settings.enabled
-    ? `user DMs are **on** for: ${settings.actions.length ? settings.actions.join(', ') : 'nothing (every action is off)'}. the moderator's name is ${settings.showModerator ? '**shown**' : '**hidden**'} in them. add \`--silent\` to a command to skip the DM.`
-    : 'user DMs are **off**. turn them back on with `/userdms enabled:true`.';
+    ? `user DMs: **on** (${settings.actions.length ? settings.actions.join(', ') : 'none'}) / moderator: **${settings.showModerator ? 'shown' : 'hidden'}**`
+    : 'user DMs: **off**';
 
 const DM_STYLE = {
     ban: { color: COLORS.deepred, title: (g) => `Banned from ${g}`, category: 'ban' },
@@ -1288,38 +1564,96 @@ const DM_STYLE = {
 
 const quoteBlock = (text) => String(text).split('\n').map(l => `> ${l}`).join('\n');
 
-async function dmUser({ guild, user, action, reason, rule, duration, infraction, moderator, excerpt, original, modNote, note, silent }) {
+const DM_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const DM_MAX_TOTAL_BYTES = 9.5 * 1024 * 1024;
+async function collectDmExcerptMedia(attachments) {
+    const items = attachments ? [...attachments.values()] : [];
+    if (!items.length) return { files: [], gallery: [], extraNames: [] };
+    const files = [];
+    const gallery = [];
+    const extraNames = [];
+    let total = 0;
+    for (const a of items) {
+        const name = String(a?.name || 'file');
+        const isImg = Boolean(a?.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(name));
+        let okHost = false;
+        try { okHost = /^(cdn\.discordapp\.com|media\.discordapp\.net)$/.test(new URL(a.url).hostname); } catch {}
+        if (!isImg || !okHost || files.length >= 4 || (a.size || 0) > DM_MAX_IMAGE_BYTES || total + (a.size || 0) > DM_MAX_TOTAL_BYTES) {
+            extraNames.push(name);
+            continue;
+        }
+        try {
+            const res = await fetchAttachment(a.url, { signal: AbortSignal.timeout(8000) });
+            if (!res.ok) { extraNames.push(name); continue; }
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length > DM_MAX_IMAGE_BYTES || total + buf.length > DM_MAX_TOTAL_BYTES) {
+                extraNames.push(name);
+                continue;
+            }
+            total += buf.length;
+            const spoiler = Boolean(a.spoiler || name.startsWith('SPOILER_'));
+            const safeBase = name.replace(/^SPOILER_/, '').replace(/[^A-Za-z0-9._\-]+/g, '_').slice(0, 64) || 'image.png';
+            const outName = `${spoiler ? 'SPOILER_' : ''}dm_${files.length + 1}_${safeBase}`;
+            files.push(new AttachmentBuilder(buf, { name: outName, ...(a.description ? { description: String(a.description).slice(0, 1024) } : {}) }));
+            const item = new MediaGalleryItemBuilder().setURL(`attachment://${outName}`).setSpoiler(spoiler);
+            if (a.description) item.setDescription(String(a.description).slice(0, 1000));
+            gallery.push(item);
+        } catch {
+            extraNames.push(name);
+        }
+    }
+    return { files, gallery, extraNames };
+}
+
+async function dmUser({ guild, user, action, reason, rule, duration, infraction, moderator, excerpt, excerptAttachments, original, modNote, note, silent, update, expires, urgent, title: titleOverride, icon: iconOverride }) {
     const settings = await getUserDms(guild.id);
     const style = DM_STYLE[action];
     if (!settings.enabled || !settings.actions.includes(style.category)) return 'off';
     if (silent) return 'silent';
     if (!user || user.bot) return 'off';
     const color = style.color;
-    const title = style.title(guild.name).slice(0, 256);
+    const heading = titleOverride ? () => titleOverride : (update ? name => `${action[0].toUpperCase() + action.slice(1)} updated in ${name}` : style.title);
+    const title = heading(guild.name).slice(0, 256);
     const showDuration = duration && (action === 'ban' || action === 'mute');
+    const excerptMedia = urgent ? { files: [], gallery: [], extraNames: [] } : await collectDmExcerptMedia(excerptAttachments);
     const blocks = [];
     if (reason) blocks.push(['Reason:', quoteBlock(clip(String(reason), 1000))]);
     if (rule) blocks.push(['Rule:', quotedRuleText(rule, 500)]);
     if (original) blocks.push(['Original reason:', quoteBlock(clip(String(original), 500))]);
-    if (excerpt) blocks.push(['Your message:', quoteBlock(clip(String(excerpt), 300))]);
-    const container = renderLogContainer({
-        title: style.title(`**${String(guild.name).replace(/([\\*_~|`>])/g, '\\$1')}**`),
-        color,
-        description: note ?? style.note,
-        plainTitle: true,
-        icon: guild.iconURL?.({ extension: 'png', size: 256 }) ?? undefined,
-        banner: guild.bannerURL?.({ extension: 'png', size: 1024 }) ?? undefined,
-        fields: [
-            { name: 'duration', value: showDuration ? (duration.label || (duration.permanent ? 'Permanent' : String(duration))) : '', inline: true },
-            { name: 'infraction', value: infraction?.case_number ? `#${infraction.case_number}` : '', inline: true },
-            { name: 'moderator', value: settings.showModerator && moderator ? moderator.username : '', inline: true },
-            { name: blocks[0]?.[0] ?? 'reason', value: blocks.length ? blocks[0][1] + blocks.slice(1).map(([label, body]) => `\n${label}\n${body}`).join('') : '', section: true, plain: true },
-            { name: 'Mod Note:', value: modNote ? quoteBlock(clip(String(modNote), 500)) : '', section: true, plain: true }
-        ]
-    });
+    if (excerpt || excerptMedia.gallery.length || excerptMedia.extraNames.length) {
+        const parts = [];
+        if (excerpt) parts.push(quoteBlock(clip(String(excerpt), 300)));
+        if (excerptMedia.extraNames.length) parts.push(quoteBlock(excerptMedia.extraNames.map(n => `[file: ${plainText(n)}]`).join('\n')));
+        blocks.push(['Your message:', parts.join('\n'), excerptMedia.gallery]);
+    }
+    await loadPictureEmojis();
+    const server = await guildEmoji(guild);
+    const glyph = iconOverride || (update ? 'infraction_edit' : urgent ? 'urgent_ban' : ({
+        ban: !duration || duration.permanent || /^perm/i.test(duration.label ?? duration) ? 'permaban' : 'ban',
+        warn: 'infraction_add', cite: 'citation', void: 'infraction_void', delete: 'infraction_delete', 'unmute-expired': 'unmute'
+    })[action] ?? action);
+    const dmBanner = await resolveBanner(guild.id, iconOverride || null);
+    const container = new ContainerBuilder();
+    if (dmBanner) addBannerBlock(container, dmBanner);
+    container.addTextDisplayComponents(textBlock(eventTitle(glyph, heading(plainText(guild.name)))));
+    const facts = [
+        note ?? style.note,
+        showDuration && `Duration: ${duration.label || (duration.permanent ? 'Permanent' : String(duration))}`,
+        expires && `Expires: ${prettyTimes(expires)}`,
+        infraction?.case_number && `Infraction: #${infraction.case_number}`,
+        settings.showModerator && moderator && `Moderator: ${plainText(moderator.username)}`
+    ].filter(Boolean);
+    if (facts.length) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(quoteBlock(facts.join('\n'))));
+    if (modNote) blocks.push(['Mod Note:', quoteBlock(clip(String(modNote), 500))]);
+    for (const [label, body, gallery] of blocks) {
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(body ? `${label}\n${body}` : label));
+        if (gallery?.length) container.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(...gallery));
+    }
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# ${server ? `${server} | ` : ''}<t:${Math.floor(Date.now() / 1000)}:f>`));
     const ruleFiles = rule && rule.length > 500
         ? [new AttachmentBuilder(Buffer.from(plainRuleText(rule)), { name: 'rule.txt' })]
         : [];
+    const dmFiles = [...ruleFiles, ...excerptMedia.files, ...(dmBanner ? [dmBanner.file()] : [])];
     const appealKind = APPEAL_KIND_OF[action];
     const buttons = [];
     if (appealKind && (await getExtras(guild.id)).appeals.enabled) {
@@ -1330,7 +1664,7 @@ async function dmUser({ guild, user, action, reason, rule, duration, infraction,
     }
     const dmRows = buttons.length ? [new ActionRowBuilder().addComponents(buttons)] : [];
     try {
-        await user.send({ flags: V2_FLAG, components: [container, ...dmRows], files: ruleFiles, allowedMentions: { parse: [] } });
+        await user.send({ flags: V2_FLAG, components: [container, ...dmRows], files: dmFiles, allowedMentions: { parse: [] } });
         return 'sent';
     } catch (err) {
         if (err.code === 50007) return 'failed';
@@ -1341,14 +1675,19 @@ async function dmUser({ guild, user, action, reason, rule, duration, infraction,
     if (reason) fields.push({ name: 'Reason', value: clip(String(reason), 1000) });
     if (original) fields.push({ name: 'Original reason', value: clip(String(original), 500) });
     if (rule) fields.push({ name: 'Rule', value: clip(String(rule), 500) });
-    if (excerpt) fields.push({ name: 'Your message', value: clip(String(excerpt), 300) });
+    if (excerpt || excerptMedia.extraNames.length) {
+        const parts = [excerpt ? clip(String(excerpt), 300) : '', ...excerptMedia.extraNames.map(n => `[file: ${n}]`)].filter(Boolean);
+        fields.push({ name: 'Your message', value: clip(parts.join('\n'), 500) });
+    }
+    if (excerptMedia.files.length) embed.setImage(`attachment://${excerptMedia.files[0].name}`);
     if (showDuration) fields.push({ name: 'Duration', value: duration.label || (duration.permanent ? 'Permanent' : String(duration)), inline: true });
+    if (expires) fields.push({ name: 'Expires', value: expires, inline: true });
     if (infraction?.case_number) fields.push({ name: 'Infraction', value: `#${infraction.case_number}`, inline: true });
     if (settings.showModerator && moderator) fields.push({ name: 'Moderator', value: moderator.username, inline: true });
     if (modNote) fields.push({ name: 'Mod note', value: clip(String(modNote), 500) });
     if (fields.length) embed.addFields(fields);
     try {
-        await user.send({ embeds: [embed], components: dmRows, files: ruleFiles, allowedMentions: { parse: [] } });
+        await user.send({ embeds: [embed], components: dmRows, files: [...ruleFiles, ...excerptMedia.files], allowedMentions: { parse: [] } });
         return 'sent';
     } catch {
         return 'failed';
@@ -1366,6 +1705,8 @@ async function runModAction(interaction, kind) {
     if (target.id === interaction.user.id) return interaction.editReply(pick(QUIPS.self));
 
     if (kind === 'unban') {
+        const blocked = await gateAntiNuke(interaction, 'unban');
+        if (blocked) return interaction.editReply(blocked);
         const reason = options.getString('reason') || 'not specified';
         if (!(await banOf(guild, target.id))) return interaction.editReply(`**${target.username}** isn't banned.`);
         const unbanKey = `${guildId}:${target.id}`;
@@ -1453,6 +1794,8 @@ async function runModAction(interaction, kind) {
     ];
 
     if (kind === 'kick') {
+        const blocked = await gateAntiNuke(interaction, 'kick');
+        if (blocked) return interaction.editReply(blocked);
         const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild, user: target, action: 'kick', reason, rule: ruleText, moderator: interaction.user, silent });
         botKicks.add(key);
         try { await guild.members.kick(target, auditReason(reason)); }
@@ -1464,6 +1807,8 @@ async function runModAction(interaction, kind) {
     }
 
     if (kind === 'mute') {
+        const blocked = await gateAntiNuke(interaction, 'mute');
+        if (blocked) return interaction.editReply(blocked);
         try { await member.timeout(timed ? Math.min(duration.ms, MAX_TIMEOUT_MS) : MAX_TIMEOUT_MS, auditReason(reason)); }
         catch (err) { return interaction.editReply(`mute failed.`); }
         const infraction = await record('mute');
@@ -1476,6 +1821,8 @@ async function runModAction(interaction, kind) {
         );
     }
 
+    const blockedSoftban = await gateAntiNuke(interaction, 'softban');
+    if (blockedSoftban) return interaction.editReply(blockedSoftban);
     const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild, user: target, action: 'softban', reason, rule: ruleText, moderator: interaction.user, silent });
     botBans.add(key);
     botUnbans.add(key);
@@ -1484,24 +1831,25 @@ async function runModAction(interaction, kind) {
     await guild.members.unban(target, auditReason('softban lift')).catch(err => console.error('softban unban error:', err.message));
     setTimeout(() => { botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
     const infraction = await record('softban');
-    logInBackground(guild, { title: `member softbanned${infraction ? `: infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: logFields(infraction, 'moderator').filter(f => f.name !== 'duration') });
+    const banLog = logInBackground(guild, { title: `member softbanned${infraction ? `: infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: logFields(infraction, 'moderator').filter(f => f.name !== 'duration') });
     const logsOn = await snapshotsOn(guild.id);
-    const logReady = logsOn && Boolean(await getLogChannel(guild, 'citation'));
-    const askNoLog = infraction && database && logsOn && !logReady;
+    const logReady = logsOn && Boolean(await getLogChannel(guild, 'messages'));
+    const askNoLog = infraction && database && !logReady;
+    const lookbackDays = askNoLog ? (await getAutoPurge(guild.id)).banCleanupDays : null;
     await interaction.editReply({
-        content: `softbanned **${target.username}**${tag(infraction)}.${dmNote(dm)} they can rejoin${!database ? '.' : !logsOn ? `. ${NO_LOGS_NOTE}` : logReady ? '; building the transcript of their messages now.' : `. ${NO_LOG_CHOICE}`}`,
+        content: `softbanned **${target.username}**${tag(infraction)}.${dmNote(dm)} they can rejoin${!database ? '.' : logReady ? '; building the transcript of their messages now.' : `. ${!logsOn ? NO_LOGS_CHOICE(lookbackDays) : NO_LOG_CHOICE(lookbackDays)}`}`,
         components: askNoLog ? [noLogButtons(target.id, infraction.case_number)] : []
     });
     if (infraction && database && logReady) {
         runBanSnapshot({
-            guild, target, infraction, moderatorId: interaction.user.id, deleteAfter: true, channelId: interaction.channelId,
+            guild, target, infraction, banLog, moderatorId: interaction.user.id, deleteAfter: true, channelId: interaction.channelId,
             notify: (text, files) => interaction.followUp({ content: text, ephemeral: true, ...(files ? { files } : {}) }).catch(() => null)
         }).catch(err => console.error('softban snapshot error:', err));
     }
 }
 
 const REMOVED_GUILD_GRACE_MS = 90 * 24 * 3600e3;
-const GUILD_TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans', 'guild_snapshots'];
+const GUILD_TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans', 'guild_snapshots', 'scheduled_messages'];
 
 async function markGuildRemoved(guildId) {
     const { error } = await database.from('bot_state').upsert({ key: `guild_left:${guildId}`, value: { at: new Date().toISOString() }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
@@ -1520,7 +1868,7 @@ async function deleteGuildData(guildId) {
         const { error } = await database.from(table).delete().eq('guild_id', guildId);
         if (error) throw new Error(`${table}: ${error.message}`);
     }
-    await database.from('bot_state').delete().eq('key', `case_floor:${guildId}`);
+    await database.from('bot_state').delete().in('key', [`case_floor:${guildId}`, `rules_posts:${guildId}`, `perms_undo:${guildId}`]);
     if (process.env.MONGODB_URI) {
         await Guild.deleteOne({ guildId });
         await Promise.all([Appeal.deleteMany({ guildId }), Ticket.deleteMany({ guildId }), Note.deleteMany({ guildId }), TempRole.deleteMany({ guildId }), Departure.deleteMany({ guildId })]);
@@ -1569,6 +1917,7 @@ async function sweepTimedPunishments() {
         return;
     }
     for (const row of expired) {
+        if (editingInfractions.has(row.id)) continue;
         const guild = client.guilds.cache.get(row.guild_id);
         if (!guild) continue;
         try {
@@ -1599,6 +1948,7 @@ async function sweepTimedPunishments() {
 
     const { data: active } = await database.from('infractions').select('*').eq('action_type', 'mute').is('ended_at', null).limit(200);
     for (const row of active || []) {
+        if (editingInfractions.has(row.id)) continue;
         if (Date.now() - (muteRenewedAt.get(row.id) ?? 0) < 3 * 3600e3) continue;
         muteRenewedAt.set(row.id, Date.now());
         const guild = client.guilds.cache.get(row.guild_id);
@@ -1607,6 +1957,8 @@ async function sweepTimedPunishments() {
         const left = row.expires_at ? new Date(row.expires_at).getTime() - Date.now() : Infinity;
         if (left <= 0) continue;
         if (muteNeedsRenewal(row.expires_at, member.communicationDisabledUntilTimestamp ?? 0, Date.now())) {
+            const current = await getInfraction(row.guild_id, row.case_number);
+            if (!current || current.ended_at || current.expires_at !== row.expires_at || editingInfractions.has(row.id)) continue;
             await member.timeout(Math.min(left, MAX_TIMEOUT_MS), 'renewing mute').catch(err => console.error('mute renewal error:', err.message));
         }
     }
@@ -1626,49 +1978,58 @@ async function reapplyMutes(member) {
     }
 }
 
+function infractionCardTitle(row) {
+    return row.status === 'voided' ? `Infraction Void: ${row.case_number}` : `Infraction #${row.case_number}`;
+}
+
 async function renderInfractionCard(args) {
     return USE_CONTAINERS ? renderInfractionCardContainer(args) : renderInfractionCardEmbed(args);
 }
 
 async function renderInfractionCardContainer({ guild, row }) {
-    const [target, moderator] = await Promise.all([
+    const [target, moderator, serverRules] = await Promise.all([
         client.users.fetch(row.target_user_id).catch(() => null),
-        client.users.fetch(row.moderator_id).catch(() => null)
+        client.users.fetch(row.moderator_id).catch(() => null),
+        getServerRules(guild.id),
+        loadPictureEmojis()
     ]);
-    const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
+    const label = stripRulePrefix(serverRules.find(r => r.id === row.rule_id)?.label);
     const custom = !row.rule_id || row.rule_id === 'custom';
     const voided = row.status === 'voided';
     const reasonText = clip(custom ? row.rule_text_snapshot : (row.reason || 'not specified'), 900) || 'not specified';
 
     const lines = [
-        `**ID:** \`#${row.case_number}\``,
-        `**Type:** \`${INFRACTION_TYPES[row.action_type] || String(row.action_type || 'manual').toLowerCase()}\``,
-        `**User:** ${target ? `${target.username} (<@${target.id}>)` : `<@${row.target_user_id}> (${row.target_user_id})`}`
+        `User: ${cardUser(target, row.target_user_id)}`,
+        `Type: ${INFRACTION_TYPES[row.action_type] || String(row.action_type || 'manual').toLowerCase()}`
     ];
-    if (!custom) lines.push(`**Rule:** \`${row.rule_id}\`${labels[row.rule_id] ? ` ${stripRulePrefix(labels[row.rule_id])}` : ''}`);
-    lines.push(`**Duration:** ${row.duration || 'Permanent'}`);
-    lines.push(`**Proof:** ${row.message_content ? clip(row.message_content, 300) : 'No proof provided'}`);
+    if (!custom) lines.push(`Rule: \`${row.rule_id}\`${label ? ` ${label}` : ''}`);
+    if (row.duration || ['ban', 'mute', 'manual'].includes(row.action_type)) lines.push(`Duration: ${row.duration || 'Permanent'}`);
+    if (row.expires_at && !row.ended_at && !voided) lines.push(`Expires: <t:${unixTs(row.expires_at)}:f>`);
+    if (row.message_content) lines.push(`Proof: ${clip(row.message_content, 300)}`);
     if (row.evidence_urls?.length) {
         const links = await resolveEvidence(guild, row.evidence_urls);
-        lines.push(`**Files:** ${links.slice(0, 5).join(', ')}${links.length > 5 ? ` and ${links.length - 5} more` : ''}`);
+        if (links.length) lines.push(`Files: ${links.slice(0, 5).join(', ')}${links.length > 5 ? ` and ${links.length - 5} more` : ''}`);
     }
-    if (voided) lines.push(`**Voided:** by <@${row.voided_by}> <t:${unixTs(row.voided_at)}:R>${row.void_reason ? `: ${clip(row.void_reason, 200)}` : ''}`);
+    if (voided) lines.push(`Voided: by <@${row.voided_by}> <t:${unixTs(row.voided_at)}:R>${row.void_reason ? `: ${clip(row.void_reason, 200)}` : ''}`);
 
-    const container = containerHeader(new ContainerBuilder().setAccentColor(voided ? COLORS.muted : COLORS.danger),
-        [`## Infraction #${row.case_number}`, lines.map(l => `> ${l}`).join('\n')].join('\n'), target?.displayAvatarURL?.() || okiteIcon());
-    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Reason**\n${codeBlock(reasonText)}`));
-    if (!custom && row.rule_text_snapshot) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Rule-text**\n${quotedRuleText(row.rule_text_snapshot, 500)}`));
-    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# Created by ${moderator?.username ?? row.moderator_id} / <t:${unixTs(row.created_at)}:f>`));
+    const container = new ContainerBuilder()
+        .addTextDisplayComponents(textBlock(eventTitle(infractionIcon(row), infractionCardTitle(row))))
+        .addSeparatorComponents(divider());
+    containerHeader(container, quoteBlock(lines.join('\n')), target?.displayAvatarURL?.() || okiteIcon());
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`Reason\n${codeBlock(reasonText, '', false)}`));
+    if (!custom && row.rule_text_snapshot) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`Rule-text\n${quotedRuleText(row.rule_text_snapshot, 500)}`));
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# Created by ${plainText(moderator?.username ?? row.moderator_id)} | <t:${unixTs(row.created_at)}:f>`));
 
     const buttons = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`infact:edit:${row.case_number}`).setLabel('Edit reason').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(`infact:edit:${row.case_number}`).setLabel('Edit').setStyle(ButtonStyle.Primary),
         voided
             ? new ButtonBuilder().setCustomId(`infact:restore:${row.case_number}`).setLabel('Restore').setStyle(ButtonStyle.Success)
             : new ButtonBuilder().setCustomId(`infact:void:${row.case_number}`).setLabel('Void').setStyle(ButtonStyle.Danger),
         new ButtonBuilder().setCustomId(`infact:history:${row.target_user_id}`).setLabel('User history').setStyle(ButtonStyle.Secondary)
     );
     if (row.message_link) buttons.addComponents(new ButtonBuilder().setLabel('Jump to message').setStyle(ButtonStyle.Link).setURL(String(row.message_link)));
-    return { flags: V2_FLAG, components: [container, buttons] };
+    container.addActionRowComponents(buttons);
+    return { flags: V2_FLAG, components: [container], allowedMentions: { parse: [] } };
 }
 
 async function renderInfractionCardEmbed({ guild, row }) {
@@ -1700,15 +2061,14 @@ async function renderInfractionCardEmbed({ guild, row }) {
     if (row.message_link) description += `\n\n**[Jump to message](${row.message_link})**`;
 
     const embed = new EmbedBuilder()
-        .setColor(voided ? COLORS.muted : COLORS.danger)
-        .setTitle(`Infraction #${row.case_number}`)
+        .setTitle(infractionCardTitle(row))
         .setDescription(description)
         .setFooter({ text: `Created by ${moderator?.username ?? row.moderator_id} (${row.moderator_id})`, iconURL: moderator?.displayAvatarURL?.() })
         .setTimestamp(new Date(row.created_at));
     if (target?.displayAvatarURL) embed.setThumbnail(target.displayAvatarURL());
 
     const components = [new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`infact:edit:${row.case_number}`).setLabel('Edit reason').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(`infact:edit:${row.case_number}`).setLabel('Edit').setStyle(ButtonStyle.Primary),
         voided
             ? new ButtonBuilder().setCustomId(`infact:restore:${row.case_number}`).setLabel('Restore').setStyle(ButtonStyle.Success)
             : new ButtonBuilder().setCustomId(`infact:void:${row.case_number}`).setLabel('Void').setStyle(ButtonStyle.Danger),
@@ -1736,39 +2096,36 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
         return { content: sub === 'user' ? `no recorded infractions for **${target.username}**.` : `**${target.username}** hasn't issued any infractions.`, embeds: [], components: [] };
     }
 
+    const total = data.length < 500 ? data.length : (await database.from('infractions').select('id', { count: 'exact', head: true }).eq('guild_id', guild.id).eq(column, target.id)).count ?? data.length;
     const labels = Object.fromEntries((await getServerRules(guild.id)).map(r => [r.id, r.label]));
     const names = Object.fromEntries(data.map(r => [r.target_user_id, client.users.cache.get(r.target_user_id)?.username]).filter(([, n]) => n));
-    const zone = await getTimezone(guild.id);
+    const zone = asContainer ? null : await getTimezone(guild.id);
     const pageList = asContainer ? null : paginateBlocks(buildInfractionBlocks(data, labels, { showTarget: sub === 'moderator', names, zone }));
     const pages = asContainer ? Math.ceil(data.length / HISTORY_PER_PAGE) : pageList.length;
     const current = Math.min(Math.max(page, 0), pages - 1);
-    const sum = summarise(data);
-
     const title = `${data.length} infraction(s) found`;
-    const stats = asContainer ? infractionSummary(data.length, sum, sub === 'moderator') : infractionStats(data.length, sum, sub === 'moderator');
     const table = asContainer ? '' : renderInfractionBlocks(pageList[current]);
     let embed = null;
     let container = null;
     if (asContainer) {
         const shown = data.slice(current * HISTORY_PER_PAGE, (current + 1) * HISTORY_PER_PAGE);
-        const name = target.globalName && target.username ? `${plainText(target.globalName)} (@${plainText(target.username)})` : plainText(target.username ?? target.id);
-        const head = `${name}\n\`\`\`\n${target.id}\n\`\`\`\n${sub === 'user' ? 'infraction history' : 'infractions issued'}`;
-        container = containerHeader(new ContainerBuilder(), head, target.displayAvatarURL?.({ size: 256 }) || okiteIcon());
-        const facts = [
-            `\`-\` ${data.length} on record / ${sum.active} active / ${sum.voided} voided`,
-            ...(sum.last ? [`\`-\` last <t:${unixTs(sum.last.at)}:R> (\`#${sum.last.number}\`)`] : []),
-            ...(sum.top && !/^custom\b/.test(sum.top) ? [`\`-\` ${sub === 'user' ? 'most broken' : 'most cited'}: ${sum.top.replace(/`/g, '').replace(/\bcustom ×\d+(, )?/g, '').replace(/, $/, '')}`] : [])
-        ];
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(facts.join('\n')));
+        await loadPictureEmojis();
+        container = new ContainerBuilder()
+            .addTextDisplayComponents(textBlock(eventTitle('history', sub === 'user' ? 'Infraction History' : 'Infractions Issued')))
+            .addSeparatorComponents(divider());
+        const identity = `${sub === 'user' ? 'User' : 'Moderator'}: ${cardUser(target)}`;
+        const count = `Total: ${total} infraction${total === 1 ? '' : 's'}`;
+        containerHeader(container, `${quoteBlock(identity)}\n\n\n${count}`, target.displayAvatarURL?.({ size: 256 }) || okiteIcon());
         const shownNames = sub === 'moderator' ? await userNames(guild, shown.map(r => r.target_user_id)) : {};
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(shown.map(r => caseLine(r, labels, { target: sub === 'moderator', names: shownNames })).join('\n'), 3200)));
+        const entries = shown.map(r => infractionEntry(r, labels, sub === 'moderator' ? shownNames[r.target_user_id] ?? `<@${r.target_user_id}>` : null));
+        for (const entry of entries) container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(entry.text));
         container.addActionRowComponents(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
             .setCustomId('infopen')
             .setPlaceholder('view a specific infraction')
-            .addOptions(shown.map(r => ({ label: `#${r.case_number} ${INFRACTION_TYPES[r.action_type] || 'warn'}${r.status === 'voided' ? ' (voided)' : ''}`, description: clip(String((!r.rule_id || r.rule_id === 'custom' ? r.rule_text_snapshot : r.reason) || 'not specified').replace(/\s+/g, ' '), 90), value: String(r.case_number) })))));
+            .addOptions(entries.map(entry => entry.option))));
     } else {
+        const stats = infractionStats(data.length, summarise(data), sub === 'moderator');
         embed = new EmbedBuilder()
-            .setColor(COLORS.muted)
             .setAuthor({ name: sub === 'user' ? target.username : `issued by ${target.username}`, iconURL: target.displayAvatarURL?.() })
             .setTitle(title)
             .setDescription([table, stats].join('\n\n'));
@@ -1789,7 +2146,10 @@ async function renderInfractionListWith({ guild, sub, target, page = 0 }, asCont
         navButtons.push(new ButtonBuilder().setCustomId(`infpage:${other}:${target.id}:0`).setLabel(`${other === 'moderator' ? 'Issued' : 'Received'} (${otherCount})`).setStyle(ButtonStyle.Secondary));
     }
     if (navButtons.length) components.push(new ActionRowBuilder().addComponents(navButtons));
-    if (asContainer) return { flags: V2_FLAG, components: [container, ...components], total: data.length };
+    if (asContainer) {
+        if (components.length) container.addActionRowComponents(...components);
+        return { flags: V2_FLAG, components: [container], total, allowedMentions: { parse: [] } };
+    }
     return { content: null, embeds: [embed], components, total: data.length };
 }
 function summarise(rows) {
@@ -1886,7 +2246,7 @@ const messageText = (m) => {
 const messageFiles = (m) => forwardOf(m)?.attachments ?? m?.attachments;
 
 function indexMessage(message) {
-    if (!database) return;
+    if (!database || isAdminOnlyChannel(message.channel)) return;
     indexBuffer.push({
         guild_id: message.guildId,
         message_id: message.id,
@@ -1926,6 +2286,7 @@ function cacheRow(m) {
 
 function cacheMessage(message) {
     if (!message.guild || message.partial || !message.author || message.author.bot) return;
+    if (isAdminOnlyChannel(message.channel)) return;
     if (message.createdTimestamp < Date.now() - CACHE_DAYS * 86400000) return;
     cacheBuffer.push(cacheRow(message));
     flushCache();
@@ -2416,7 +2777,7 @@ async function sweepUserMessages(guild, userId, days, capMs, onFound, firstChann
 
 async function archiveAttachments(guild, messages, pending, target, prefetched) {
     const held = prefetched ? await prefetched : new Map();
-    const logChannel = await getLogChannel(guild, 'citation');
+    const logChannel = await getLogChannel(guild, 'messages');
     if (!logChannel) return { archived: 0, failed: 0, skipped: [], refs: [], error: 'no log channel' };
 
     const items = messages.flatMap(m => Array.from(m.attachments.values()).map(a => ({ a, m })));
@@ -2464,12 +2825,15 @@ async function archiveAttachments(guild, messages, pending, target, prefetched) 
         const shown = entries.filter(Boolean);
         let sent = null;
         if (USE_CONTAINERS) {
-            const card = containerHeader(new ContainerBuilder().setAccentColor(COLORS.danger), `## Archive for ${target.username}\n> **Infraction:** \`#${pending.case_number}\`\n> **Batch:** ${i + 1}/${batches.length}`, target.displayAvatarURL?.() || okiteIcon());
-            card.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Files**\n${clip(shown.map(e => e.line).join('\n'), 1500)}`));
+            await loadPictureEmojis();
+            const card = new ContainerBuilder().addTextDisplayComponents(textBlock(eventTitle('archive', `Ban Archive: Infraction #${pending.case_number}`))).addSeparatorComponents(divider());
+            containerHeader(card, `> User: ${cardUser(target)}\n> Batch: ${i + 1}/${batches.length}\n> Attachments: ${ready.length} (${formatSize(batch.bytes)})`, target.displayAvatarURL?.() || okiteIcon());
+            card.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`Files\n${clip(shown.map(e => e.line).join('\n'), 1500)}`));
             const gallery = shown.filter(e => e.media);
             const others = shown.filter(e => !e.media);
             if (gallery.length) card.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(...gallery.map(e => new MediaGalleryItemBuilder().setURL(`attachment://${e.name}`).setSpoiler(true))));
             if (others.length) card.addFileComponents(...others.map(e => new FileBuilder().setURL(`attachment://${e.name}`)));
+            card.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
             sent = await logChannel.send({ flags: V2_FLAG, components: [card], files: ready, allowedMentions: { parse: [] } }).catch(err => { console.error('archive card error:', err.message); return null; });
         }
         if (!sent) sent = await logChannel.send({
@@ -2483,22 +2847,114 @@ async function archiveAttachments(guild, messages, pending, target, prefetched) 
     return { archived, failed, skipped, refs };
 }
 
+async function postArchiveCard({ guild, logChannel, modPing, target, infraction, moderatorId, messages, missing, deleteFailures, cleanup, deleteAfter, attachments, totalBytes, transcriptName, transcriptText, prefetched, banLog }) {
+    const transcriptBytes = Buffer.byteLength(transcriptText);
+    if (attachments.length > 9 || totalBytes + transcriptBytes > MAX_UPLOAD_BYTES) {
+        console.warn(`combined archive skipped for #${infraction.case_number}: ${attachments.length} attachment(s), ${totalBytes + transcriptBytes} bytes (limit 9 files / ${MAX_UPLOAD_BYTES} bytes)`);
+        return false;
+    }
+    const held = cleanup ? await prefetched : null;
+    const missed = cleanup ? attachments.filter(a => !held?.has(a.id)).length : 0;
+    if (missed) {
+        console.warn(`combined archive skipped for #${infraction.case_number}: ${missed} attachment(s) failed prefetch`);
+        return false;
+    }
+    await loadPictureEmojis();
+    const deadline = Math.floor(Date.now() / 1000 + BAN_PROMPT_HOURS * 3600);
+    const files = attachments.map(a => ({
+        id: a.id, name: `SPOILER_${a.id}-${safeName(a.name)}`, image: /^(image|video)\//.test(a.contentType || '')
+    }));
+    const archive = {
+        title: eventTitle('transcript', `Ban Transcript: Infraction #${infraction.case_number}`),
+        avatar: target.displayAvatarURL?.({ size: 256 }) || okiteIcon(),
+        facts: `> User: ${cardUser(target)}\n> Messages recovered: ${messages.length}\n> Unavailable: ${missing}${deleteFailures ? `\n> Not deleted: ${deleteFailures}` : ''}`,
+        transcript: transcriptName, files, cleanup, deadline, logRef: await banLogRef(banLog),
+        heading: eventTitle('archive', `Attachments: ${files.length} file${files.length === 1 ? '' : 's'} (${formatSize(totalBytes)})`),
+        retainOriginals: !cleanup && !deleteAfter
+    };
+    const { data: pending, error } = await database.from('pending_bans').insert({
+        guild_id: guild.id, case_number: infraction.case_number, target_user_id: target.id, moderator_id: moderatorId || null,
+        refs: [{ archive }, ...messages.map(m => ({ c: m.channelId, m: m.id }))],
+        delete_after: !cleanup && deleteAfter, deadline: new Date(deadline * 1000).toISOString()
+    }).select().single();
+    if (error) { console.error('archive prompt insert error:', error.message); return false; }
+    const uploads = [new AttachmentBuilder(Buffer.from(transcriptText), { name: transcriptName })];
+    if (cleanup) {
+        for (const f of files) uploads.push(new AttachmentBuilder(held.get(f.id), { name: f.name }));
+    }
+    const preview = cleanup ? files : files.map((f, i) => ({ ...f, url: attachments[i].url }));
+    let sent;
+    try {
+        const card = archiveCard({ ...archive, files: preview }, pending.id);
+        sent = await logChannel.send({ flags: V2_FLAG, components: [...modPing.components, card], files: uploads, allowedMentions: modPing.mentions });
+    } catch (err) {
+        await database.from('pending_bans').delete().eq('id', pending.id);
+        console.error('combined archive send error:', err.message);
+        return false;
+    }
+    const saved = await database.from('pending_bans').update({ prompt_channel_id: sent.channelId, prompt_message_id: sent.id }).eq('id', pending.id);
+    if (saved.error) throw saved.error;
+    return true;
+}
+
+async function finishArchiveCard(guild, pending, save, by) {
+    const [{ archive }, ...refs] = pending.refs;
+    const channel = guild.channels.cache.get(pending.prompt_channel_id) ?? await guild.channels.fetch(pending.prompt_channel_id);
+    const message = await channel.messages.fetch(pending.prompt_message_id);
+    const uploads = [];
+    let messages = [];
+    if (pending.delete_after || (save && !archive.cleanup)) ({ messages } = await fetchSnapshot(guild, refs));
+    if (save && !archive.cleanup) {
+        const originals = messages.flatMap(m => [...m.attachments.values()]).filter(a => archive.files.some(f => f.id === a.id));
+        const held = await prefetchAttachments(originals);
+        for (const f of archive.files) {
+            if (!held.has(f.id)) throw new Error('archive download failed');
+            uploads.push(new AttachmentBuilder(held.get(f.id), { name: f.name }));
+        }
+    }
+    const decision = save ? 'archived' : 'erased';
+    const label = !archive.cleanup && !save
+        ? (by ? `evidence not saved. (infraction #${pending.case_number}), decided by <@${by.id}>` : `no answer within ${BAN_PROMPT_HOURS}h, evidence not saved.`)
+        : by ? `Attachments ${decision} by <@${by.id}> (@${plainText(by.username)})` : `Attachments erased after ${BAN_PROMPT_HOURS} hours`;
+    await message.edit(archiveEdit(message, archive, { keep: save, label }, uploads));
+    if (save) {
+        const { data: row } = await database.from('infractions').select('evidence_urls').eq('guild_id', guild.id).eq('case_number', pending.case_number).maybeSingle();
+        const ref = `msg:${message.channelId}:${message.id}`;
+        const result = await database.from('infractions').update({ evidence_urls: [...new Set([...(row?.evidence_urls || []), ref])] }).eq('guild_id', guild.id).eq('case_number', pending.case_number);
+        if (result.error) console.error('archive evidence link error:', result.error.message);
+    }
+    await database.from('pending_bans').update({ status: 'done', refs: [] }).eq('id', pending.id);
+    const [, channelId, messageId] = archive.logRef.split(':');
+    await updateBanLog(guild, channelId, messageId, decision);
+    if (pending.delete_after) await deleteSnapshotMessages(guild, messages);
+    return label;
+}
+
 async function editBanPrompt(guild, pending, content) {
     if (!pending.prompt_channel_id || !pending.prompt_message_id) return;
     const channel = guild.channels.cache.get(pending.prompt_channel_id);
     const message = await channel?.messages.fetch(pending.prompt_message_id).catch(() => null);
     if (!message) return;
-    const first = message.components?.[0];
+    const ping = archivePromptPing(message);
+    const first = message.components?.find(c => c.type === ComponentType.Container);
     if (first?.type === ComponentType.Container) {
-        const container = new ContainerBuilder(first.toJSON());
+        const container = new ContainerBuilder({ ...first.toJSON(), components: first.toJSON().components.filter(c => c.type !== ComponentType.ActionRow) });
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(content));
-        await message.edit({ flags: V2_FLAG, components: [container], allowedMentions: { parse: [] } }).catch(err => console.error('ban prompt edit error:', err.message));
+        await message.edit({ flags: V2_FLAG, components: [...ping.components, container], allowedMentions: ping.allowedMentions }).catch(err => console.error('ban prompt edit error:', err.message));
         return;
     }
-    await message.edit({ content, components: [], allowedMentions: { parse: [] } }).catch(() => null);
+    await message.edit({ content: ping.content + content, components: [], allowedMentions: ping.allowedMentions }).catch(() => null);
 }
 
-async function finalizeBan(guild, pending, { save, by }) {
+async function finalizeBan(guild, pending, { save, by, logChannelId, logMessageId }) {
+    if (pending.refs[0]?.archive) {
+        try {
+            return await finishArchiveCard(guild, pending, save, by);
+        } catch (err) {
+            await database.from('pending_bans').update({ status: 'awaiting' }).eq('id', pending.id).eq('status', 'processing');
+            throw err;
+        }
+    }
     const target = await client.users.fetch(pending.target_user_id).catch(() => ({ id: pending.target_user_id, username: pending.target_user_id }));
     const { messages } = await fetchSnapshot(guild, pending.refs);
 
@@ -2508,8 +2964,10 @@ async function finalizeBan(guild, pending, { save, by }) {
         { name: 'user', value: who(target), inline: true }
     ];
 
+    let decision = 'erased';
     if (save) {
         const result = await archiveAttachments(guild, messages, pending, target);
+        decision = result.archived ? 'archived' : null;
         if (result.refs.length) {
             const { data: row } = await database.from('infractions').select('evidence_urls').eq('guild_id', pending.guild_id).eq('case_number', pending.case_number).maybeSingle();
             await database.from('infractions').update({ evidence_urls: [...(row?.evidence_urls || []), ...result.refs] }).eq('guild_id', pending.guild_id).eq('case_number', pending.case_number);
@@ -2525,10 +2983,11 @@ async function finalizeBan(guild, pending, { save, by }) {
     }
 
     await database.from('pending_bans').update({ status: 'done' }).eq('id', pending.id);
+    if (by && decision) await updateBanLog(guild, logChannelId, logMessageId, decision);
     await editBanPrompt(guild, pending, `${summary} (infraction #${pending.case_number})${by ? `, decided by <@${by.id}>` : ''}`);
     await sendLog(guild, {
         title: `infraction #${pending.case_number}: ${save ? 'attachments archived' : 'attachments not saved'}`,
-        kind: 'citation',
+        kind: 'messages',
         color: save ? COLORS.good : COLORS.muted,
         description: summary,
         fields
@@ -2553,16 +3012,17 @@ async function sweepPendingBans() {
     }
 }
 
-const NO_LOG_NOTE = 'no log channel is set, so no transcript or save prompt was made and their messages stay up. set one with /setlog.';
-const NO_LOGS_NOTE = 'message logs are off for this server, so no transcript was made and their messages stay up. turn them on with /messagelogs.';
-const NO_LOG_CHOICE = 'no log channel set - transcription not feasible; leave messages or purge?';
+const NO_LOG_NOTE = 'no log channel set; skipped transcript + deletion.';
+const NO_LOGS_NOTE = 'message-logs and ban-cleanup off; skipped transcript + deletion.';
+const NO_LOG_CHOICE = (days) => `no log channel set; purge their messages? (${days}d)`;
+const NO_LOGS_CHOICE = (days) => `message-logs and ban-cleanup off; purge their messages? (${days}d)`;
 
 const noLogButtons = (userId, caseNumber) => new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(`nolog_keep:${userId}:${caseNumber}`).setLabel('Leave').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId(`nolog_delete:${userId}:${caseNumber}`).setLabel('Purge').setStyle(ButtonStyle.Danger)
 );
 
-async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAfter, notify, channelId }) {
+async function runBanSnapshot({ guild, target, infraction, banLog, moderatorId, deleteAfter, notify, channelId }) {
     const settings = await getAutoPurge(guild.id);
     const cleanup = settings.banCleanup && deleteAfter;
     const days = cleanup ? settings.banCleanupDays : 7;
@@ -2570,7 +3030,7 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
         notify?.(NO_LOGS_NOTE);
         return;
     }
-    const logChannel = await getLogChannel(guild, 'citation');
+    const logChannel = await getLogChannel(guild, 'messages');
     if (!logChannel) {
         console.warn(`ban snapshot skipped for infraction #${infraction.case_number}: no log channel in ${guild.id}`);
         notify?.(NO_LOG_NOTE);
@@ -2581,8 +3041,20 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
     const mePerms = logChannel.permissionsFor?.(guild.members.me);
     const canPost = !!mePerms?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AttachFiles]);
     const streaming = cleanup && canPost;
+    const transcriptLog = {
+        title: `ban transcript: infraction #${infraction.case_number}`,
+        kind: 'messages',
+        color: COLORS.danger
+    };
     const noMessages = async () => {
-        await sendLog(guild, { title: `ban snapshot: infraction #${infraction.case_number}`, kind: 'citation', color: COLORS.muted, description: `no messages from ${target.username} found in the last ${days} days.` });
+        await sendLog(guild, {
+            ...transcriptLog,
+            fields: [
+                { name: 'user', value: who(target), inline: true },
+                { name: 'messages recovered', value: '0', inline: true },
+                { name: 'lookback', value: `${days} ${days === 1 ? 'day' : 'days'}`, inline: true }
+            ]
+        });
         notify?.(`no transcript: no messages from **${target.username}** were found in the last ${days} days.`);
     };
 
@@ -2677,10 +3149,16 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
 
     const transcriptName = `ban-${infraction.case_number}-${target.id}.txt`;
     const transcriptText = buildBanTranscript(target, infraction, messages, missing);
+    if (USE_CONTAINERS && attachments.length && await postArchiveCard({
+        guild, logChannel, modPing, target, infraction, moderatorId, messages, missing, deleteFailures, cleanup,
+        deleteAfter, attachments, totalBytes, transcriptName, transcriptText, prefetched, banLog
+    })) {
+        if (cleanup && !deleted) await deleteSnapshotMessages(guild, messages);
+        notify?.(`transcript posted in the log channel: ${messages.length} message${messages.length === 1 ? '' : 's'} recovered${missing ? `, ${missing} unavailable` : ''}.`);
+        return;
+    }
     const transcriptEntry = {
-        title: `ban transcript: infraction #${infraction.case_number}`,
-        kind: 'citation',
-        color: COLORS.danger,
+        ...transcriptLog,
         fields: [
             { name: 'user', value: who(target), inline: true },
             { name: 'messages recovered', value: String(messages.length), inline: true },
@@ -2723,25 +3201,28 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
             }
             archivedFiles = result.archived;
             if (!archivedFiles) {
-                await sendLog(guild, { title: `attachments not archived: infraction #${infraction.case_number}`, kind: 'citation', color: COLORS.muted, description: `${attachments.length} attachment${attachments.length === 1 ? '' : 's'} from ${target.username} could not be copied before their messages were deleted${result.error ? ` (${result.error})` : ''}. the file names are in the transcript.` });
+                await sendLog(guild, { title: `attachments not archived: infraction #${infraction.case_number}`, kind: 'messages', color: COLORS.muted, description: `${attachments.length} attachment${attachments.length === 1 ? '' : 's'} from ${target.username} could not be copied before their messages were deleted${result.error ? ` (${result.error})` : ''}. the file names are in the transcript.` });
             }
             archiveNote = `, ${result.archived} file${result.archived === 1 ? '' : 's'} archived${result.failed ? `, ${result.failed} failed` : ''}${result.skipped.length ? `, ${result.skipped.length} too large to re-upload` : ''}`;
         }
         if (archivedFiles) {
+            const logRef = await banLogRef(banLog);
             const facts = [`> **Infraction:** \`#${infraction.case_number}\``, `> **User:** ${target.username} (<@${target.id}>)`, `> **Archived:** ${archivedFiles} file${archivedFiles === 1 ? '' : 's'} (${formatSize(totalBytes)})`, `> **Chat:** their messages were deleted`].join('\n');
             const files = clip(attachments.map(describeAttachment).join('\n'), 1200);
-            const warning = '**If any of this may be illegal (such as CSAM), choose "erase"**, then report it with Discord\'s Report Message and to your national hotline.';
+            const warning = archiveWarning();
             const decide = new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId(`ban_keep:${infraction.case_number}`).setLabel('archive').setStyle(ButtonStyle.Primary),
-                new ButtonBuilder().setCustomId(`ban_remove:${infraction.case_number}`).setLabel('erase').setStyle(ButtonStyle.Danger)
+                new ButtonBuilder().setCustomId(`ban_keep:${infraction.case_number}${logRef}`).setLabel('Archive').setStyle(ButtonStyle.Primary),
+                new ButtonBuilder().setCustomId(`ban_remove:${infraction.case_number}${logRef}`).setLabel('Erase').setStyle(ButtonStyle.Danger)
             );
             const avatar = target.displayAvatarURL?.();
             let prompt = null;
             if (USE_CONTAINERS) {
-                const container = containerHeader(new ContainerBuilder().setAccentColor(COLORS.danger), `## Attachments archived from ${target.username}\n${facts}`, avatar || okiteIcon());
-                container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Files**\n${codeBlock(files)}`));
+                const container = new ContainerBuilder().addTextDisplayComponents(textBlock(eventTitle('archive', `Attachments Archived: Infraction #${infraction.case_number}`))).addSeparatorComponents(divider());
+                containerHeader(container, `> User: ${cardUser(target)}\n> Archived: ${archivedFiles} file${archivedFiles === 1 ? '' : 's'} (${formatSize(totalBytes)})\n> Messages: deleted`, avatar || okiteIcon());
+                container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`Files\n${codeBlock(files, '', false)}`));
                 container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(warning));
-                prompt = await logChannel.send({ flags: V2_FLAG, components: [...modPing.components, container, decide], allowedMentions: modPing.mentions }).catch(err => { console.error('archive prompt container error:', err.message); return null; });
+                container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`)).addActionRowComponents(decide);
+                prompt = await logChannel.send({ flags: V2_FLAG, components: [...modPing.components, container], allowedMentions: modPing.mentions }).catch(err => { console.error('archive prompt container error:', err.message); return null; });
             }
             if (!prompt) {
                 const embed = new EmbedBuilder().setColor(COLORS.danger).setTitle(`Attachments archived from ${target.username}`).setDescription([facts, `**Files**\n${files}`, warning].join('\n\n')).setTimestamp();
@@ -2760,25 +3241,22 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
 
     const promptFacts = [`> **Infraction:** \`#${infraction.case_number}\``, `> **User:** ${target.username} (<@${target.id}>)`, `> **Attachments:** ${attachments.length} (${formatSize(totalBytes)})`, `> **Transcript:** already logged`, `> **Copied so far:** nothing`, `> **Validity:** ${BAN_PROMPT_HOURS}h`].join('\n');
     const promptFiles = clip(attachments.map(describeAttachment).join('\n'), 1200);
-    const promptNotice = deleteAfter
-        ? `Their attachments stay up until you answer, then okite deletes them. If nobody answers they are deleted after ${BAN_PROMPT_HOURS} hours and nothing is saved.`
-        : 'Their messages were not deleted by this ban.';
-    const promptWarning = '**Do not save anything that may be illegal (such as CSAM).** Choose "don\'t save", then report it with Discord\'s Report Message and to your national hotline.';
+    const promptWarning = () => archiveWarning(unixTs(pending.deadline), !deleteAfter);
     const avatar = target.displayAvatarURL?.();
     const promptEmbed = () => {
         const embed = new EmbedBuilder()
             .setColor(COLORS.danger)
             .setTitle(`Save attachments from ${target.username}?`)
-            .setDescription([promptFacts, `**Files**\n${promptFiles}`, promptNotice, promptWarning].join('\n\n'))
+            .setDescription([promptFacts, `**Files**\n${promptFiles}`, promptWarning()].join('\n\n'))
             .setTimestamp();
         if (avatar) embed.setThumbnail(avatar);
         return embed;
     };
     const promptContainer = () => {
-        const container = containerHeader(new ContainerBuilder().setAccentColor(COLORS.danger), `## Save attachments from ${target.username}?\n${promptFacts}`, avatar || okiteIcon());
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Files**\n${codeBlock(promptFiles)}`));
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`${promptNotice}\n\n${promptWarning}`));
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        const container = new ContainerBuilder().addTextDisplayComponents(textBlock(eventTitle('archive', `Save Attachments: Infraction #${infraction.case_number}`))).addSeparatorComponents(divider());
+        containerHeader(container, `> User: ${cardUser(target)}\n> Attachments: ${attachments.length} (${formatSize(totalBytes)})\n> Transcript: logged\n> Copied: none`, avatar || okiteIcon());
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`Files\n${codeBlock(promptFiles, '', false)}`));
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(promptWarning()), textBlock('Archive attachments?'));
         return container;
     };
 
@@ -2797,12 +3275,13 @@ async function runBanSnapshot({ guild, target, infraction, moderatorId, deleteAf
         return;
     }
 
+    const logRef = await banLogRef(banLog);
     const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`ban_save:${pending.id}`).setLabel('save attachments').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId(`ban_skip:${pending.id}`).setLabel('don\'t save').setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId(`ban_save:${pending.id}${logRef}`).setLabel('Archive').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(`ban_skip:${pending.id}${logRef}`).setLabel('Erase').setStyle(ButtonStyle.Danger)
     );
     let sent = USE_CONTAINERS
-        ? await logChannel.send({ flags: V2_FLAG, components: [...modPing.components, promptContainer(), row], allowedMentions: modPing.mentions }).catch(err => { console.error('ban prompt container error:', err.message); return null; })
+        ? await logChannel.send({ flags: V2_FLAG, components: [...modPing.components, promptContainer().addActionRowComponents(row)], allowedMentions: modPing.mentions }).catch(err => { console.error('ban prompt container error:', err.message); return null; })
         : null;
     if (!sent) sent = await logChannel.send({ ...modPing.content, embeds: [promptEmbed()], components: [row], allowedMentions: modPing.mentions });
     await database.from('pending_bans').update({ prompt_channel_id: sent.channelId, prompt_message_id: sent.id }).eq('id', pending.id);
@@ -2820,9 +3299,12 @@ client.on(Events.ShardReconnecting, (id) => console.warn(`shard ${id} reconnecti
 client.on(Events.ShardResume, (id, replayed) => console.log(`shard ${id} resumed, ${replayed} events replayed`));
 
 process.on('exit', () => { if (heartbeatEnabled) { lastSeenLocal = Date.now(); saveStateNow(); } spoolSync(); });
+let shuttingDown = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, async () => {
-        await Promise.race([Promise.all([flushAll(), heartbeatEnabled ? saveSnapshots() : null, heartbeatEnabled ? saveLastSeen() : null]).catch(() => null), new Promise(r => setTimeout(r, 3000))]);
+        if (shuttingDown) return;
+        shuttingDown = true;
+        await Promise.race([Promise.all([flushAll(), flushActiveUserPurges(), heartbeatEnabled ? saveSnapshots() : null, heartbeatEnabled ? saveLastSeen() : null]).catch(() => null), new Promise(r => setTimeout(r, 8000))]);
         saveStateNow();
         process.exit(0);
     });
@@ -2840,7 +3322,8 @@ async function resolveEvidence(guild, entries) {
             const channel = guild.channels.cache.get(channelId);
             const message = await channel?.messages.fetch(messageId).catch(() => null);
             if (!message) { links.push(`${entry} (archive message deleted)`); continue; }
-            message.attachments.forEach(a => links.push(`[${a.name}](${a.url})`));
+            if (isV2Message(message)) links.push(`[archive](${message.url})`);
+            else message.attachments.forEach(a => links.push(`[${a.name}](${a.url})`));
         } else {
             links.push(entry);
         }
@@ -2849,30 +3332,49 @@ async function resolveEvidence(guild, entries) {
 }
 
 const pendingDeleteAudits = new Map();
+const seenDeleteAudits = new Map();
 async function findMessageDeleter(guild, authorId, channelId) {
-    const observed = Date.now();
     if (!pendingDeleteAudits.has(guild.id)) {
         const pending = new Promise(resolve => setTimeout(resolve, 1200))
-            .then(() => guild.fetchAuditLogs({ type: AuditLogEvent.MessageDelete, limit: 10 }))
+            .then(async () => {
+                const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MessageDelete, limit: 10 });
+                const fetchedAt = Date.now();
+                let seen = seenDeleteAudits.get(guild.id);
+                if (!seen) { seen = new Map(); seenDeleteAudits.set(guild.id, seen); }
+                const changed = [];
+                for (const entry of logs.entries.values()) {
+                    const count = entry.extra?.count ?? 1;
+                    const prev = seen.get(entry.id);
+                    const fresh = prev === undefined
+                        ? Math.abs(fetchedAt - entry.createdTimestamp) < 15000
+                        : count > prev;
+                    seen.delete(entry.id);
+                    seen.set(entry.id, count);
+                    if (fresh) changed.push(entry);
+                }
+                while (seen.size > 100) seen.delete(seen.keys().next().value);
+                return changed;
+            })
             .finally(() => pendingDeleteAudits.delete(guild.id));
         pendingDeleteAudits.set(guild.id, pending);
     }
     try {
-        const logs = await pendingDeleteAudits.get(guild.id);
-        const entry = logs.entries.find(e => e.target?.id === authorId
-            && (!e.extra?.channel || e.extra.channel.id === channelId)
-            && Math.abs(observed - e.createdTimestamp) < 15000);
+        const changed = await pendingDeleteAudits.get(guild.id);
+        const entry = changed.find(e => e.target?.id === authorId
+            && (!e.extra?.channel || e.extra.channel.id === channelId));
         return entry ? { kind: 'mod', executor: entry.executor } : { kind: 'unmatched' };
     } catch {
         return { kind: 'unknown' };
     }
 }
 
-async function findExecutor(guild, type, targetId) {
+async function findExecutor(guild, type, targetId, { limit = 5, changeKey = null, maxAgeMs = 10000 } = {}) {
     try {
-        const logs = await guild.fetchAuditLogs({ type, limit: 5 });
-        const entry = logs.entries.find(e => e.target?.id === targetId && Date.now() - e.createdTimestamp < 10000);
-        return entry ? { executor: entry.executor, reason: entry.reason, changes: entry.changes } : null;
+        const logs = await guild.fetchAuditLogs({ type, limit });
+        const entry = logs.entries.find(e => e.target?.id === targetId
+            && Date.now() - e.createdTimestamp < maxAgeMs
+            && (!changeKey || e.changes?.some(c => c.key === changeKey)));
+        return entry ? { executor: entry.executor, reason: entry.reason, changes: entry.changes, createdTimestamp: entry.createdTimestamp } : null;
     } catch {
         return null;
     }
@@ -2918,38 +3420,52 @@ function mentionList(ids, max = 25) {
     return lines.join('\n');
 }
 
-async function executePurge(interaction, toDelete, { label, detailFields = [] }) {
+const scopedPurge = require('./scoped-purge');
+
+async function executePurge(interaction, toDelete, { label, detailFields = [], scoped, rangeFilter, commandMessage = null }) {
     const user = interaction.user;
     const toDeleteIds = toDelete.map(m => m.id);
+    const authors = [...new Set(toDelete.map(m => m.author.id))];
 
-    if (toDelete.length > 200) {
-        const confirmRow = new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId('purge_confirm').setLabel(`confirm delete of ${toDelete.length} messages`).setStyle(ButtonStyle.Danger),
-            new ButtonBuilder().setCustomId('purge_cancel').setLabel('cancel').setStyle(ButtonStyle.Secondary)
-        );
-
-        const confirmReply = await interaction.editReply({
-            content: `purge **${toDelete.length}** messages? (Y/N)`,
-            components: [confirmRow]
-        });
-
-        const confirmation = await confirmReply.awaitMessageComponent({
-            filter: i => i.user.id === user.id,
-            time: 30000
-        }).catch(() => null);
-
-        if (!confirmation || confirmation.customId === 'purge_cancel') {
-            markedpurgestarts.delete(user.id);
-            return interaction.editReply({
-                content: confirmation ? 'purge cancelled.' : 'confirmation timed out, purge cancelled.',
-                components: []
-            });
+    const groups = new Map();
+    if (scoped || toDelete.length > 200) {
+        if (scoped) for (const m of toDelete) {
+            if (!groups.has(m.channelId)) groups.set(m.channelId, []);
+            groups.get(m.channelId).push(m);
         }
-
-        await confirmation.update({ content: `purging ${toDelete.length} messages...`, components: [] });
+        const prompt = await interaction.editReply({
+            content: scoped ? scopedPurge.preview(scoped, toDelete.length, groups.size) : scopedPurge.rangePreview(toDelete, rangeFilter),
+            allowedMentions: { parse: [] },
+            components: [new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId('purge_confirm').setLabel('Purge').setStyle(ButtonStyle.Danger),
+                new ButtonBuilder().setCustomId('purge_cancel').setLabel('Cancel').setStyle(ButtonStyle.Secondary)
+            )]
+        });
+        const decision = await scopedPurge.confirm(interaction, prompt, 'purge_confirm', scoped || toDelete.length > 1000 ? 60000 : 30000);
+        const finish = content => decision?.component ? decision.component.update({ content, components: [] }) : interaction.editReply({ content, components: [] });
+        if (!decision?.yes) {
+            if (!scoped) markedpurgestarts.delete(user.id);
+            if (decision?.busy) return finish('another confirmation is pending in this channel.');
+            return finish(decision ? 'no action executed.' : 'confirmation timed out.');
+        }
+        await finish(`purging ${toDelete.length} messages…`);
+        const member = await interaction.guild.members.fetch({ user: user.id, force: true }).catch(() => null);
+        const channels = scoped ? [...groups.values()].map(([m]) => m.channel) : [interaction.channel];
+        if (scoped?.category && channels.some(c => scopedPurge.parentCategory(c) !== scoped.category.id)) {
+            return interaction.editReply('category changed. purge aborted.');
+        }
+        if (!member || channels.some(c => !scopedPurge.canPurge(c, member) || !scopedPurge.canPurge(c, interaction.guild.members.me))) {
+            return interaction.editReply('permissions changed. purge aborted.');
+        }
     }
 
-    const header = `${label} executed by: ${user.username} (${user.id}) // channel: #${interaction.channel.name} (${interaction.channelId}) // count: ${toDelete.length}\n---`;
+    const scope = scoped ? [...groups].map(([id, list]) => `#${list[0].channel.name} (${id}): ${list.length}`).join('\n') : '';
+    const header = `${label} executed by: ${user.username} (${user.id}) // channel: #${interaction.channel.name} (${interaction.channelId}) // count: ${toDelete.length}\n${scope ? scope + '\n' : ''}---`;
+    const cfgForPurge = process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guildId) : config;
+    const bbId = cfgForPurge?.blackboxChannelId || config.blackboxChannelId || null;
+    const inBlackbox = !scoped && Boolean(bbId && interaction.channelId === bbId);
+    const inNonBbLog = !scoped && await isNonBlackboxLogChannel(interaction.guildId, interaction.channelId);
+    const inAdminOnly = !scoped && isAdminOnlyChannel(interaction.channel);
     const logsLines = [];
     for (const m of toDelete) {
         const time = m.createdAt.toISOString();
@@ -2960,74 +3476,174 @@ async function executePurge(interaction, toDelete, { label, detailFields = [] })
         if (m.embeds.length > 0) extras += ` [${m.embeds.length} embed(s)]`;
         if (m.stickers.size > 0) extras += ` [stickers: ${m.stickers.map(s => s.name).join(', ')}]`;
         if (m.reference?.messageId) extras += ` [reply to ${m.reference.messageId}]`;
-        logsLines.push(`[${time}] ${m.author.username} (${m.author.id}) <${m.id}>: ${messageText(m)}${extras}`);
+        const body = inNonBbLog ? (extractBlackboxText(m) || messageText(m)) : messageText(m);
+        logsLines.push(`[${time}] ${scoped ? `#${m.channel.name} (${m.channelId}) ` : ''}${m.author.username} (${m.author.id}) <${m.id}>: ${body}${extras}`);
     }
     const transcript = `${header}\n${logsLines.join('\n')}`;
 
-    const authors = [...new Set(toDelete.map(m => m.author.id))];
-    const logged = await sendLog(interaction.guild, {
-        title: label,
-        kind: 'purge',
-        color: COLORS.danger,
-        fields: [
-            { name: 'moderator', value: who(user), inline: true },
-            { name: 'channel', value: `<#${interaction.channelId}>`, inline: true },
-            { name: 'messages', value: String(toDelete.length), inline: true },
-            { name: 'unique authors', value: String(authors.length), detail: mentionList(authors), inline: true },
-            ...detailFields,
-            { name: 'time-span', value: `${toDelete[0].createdAt.toISOString()} → ${toDelete[toDelete.length - 1].createdAt.toISOString()}` },
-            { name: 'preview', value: purgePreview(toDelete, undefined, await getTimezone(interaction.guildId)), section: true, quote: true }
-        ],
-        file: { name: `purge-${interaction.channelId}-${Date.now()}.txt`, content: transcript }
-    });
+    let logged = true;
+    if (inNonBbLog) {
+        const bbChannel = await getLogChannel(interaction.guild, 'blackbox').catch(() => null);
+        if (bbChannel) {
+            await sendLog(interaction.guild, {
+                title: `log ${label}`,
+                kind: 'blackbox',
+                color: COLORS.deepred,
+                fields: [
+                    { name: 'moderator', value: who(user), inline: true },
+                    { name: 'channel', value: `<#${interaction.channelId}>`, inline: true },
+                    { name: 'messages', value: String(toDelete.length), inline: true },
+                    { name: 'unique authors', value: String(authors.length), detail: mentionList(authors), inline: true },
+                    ...detailFields,
+                    { name: 'time-span', value: `${toDelete[0].createdAt.toISOString()} → ${toDelete[toDelete.length - 1].createdAt.toISOString()}` }
+                ],
+                file: { name: `blackbox-purge-${interaction.channelId}-${Date.now()}.txt`, content: transcript }
+            }).catch(() => null);
+        }
+    } else if (!inBlackbox && !inAdminOnly) {
+        logged = await sendLog(interaction.guild, {
+            title: label,
+            kind: 'purge',
+            color: COLORS.danger,
+            fields: [
+                { name: 'moderator', value: who(user), inline: true },
+                scoped ? { name: 'channels', value: String(groups.size), detail: clip(scope, 850), inline: true }
+                    : { name: 'channel', value: `<#${interaction.channelId}>`, inline: true },
+                { name: 'messages', value: String(toDelete.length), inline: true },
+                { name: 'unique authors', value: String(authors.length), detail: mentionList(authors), inline: true },
+                ...detailFields,
+                { name: 'time-span', value: `${toDelete[0].createdAt.toISOString()} → ${toDelete[toDelete.length - 1].createdAt.toISOString()}` },
+                { name: 'preview', value: purgePreview(toDelete, undefined, await getTimezone(interaction.guildId)), section: true, quote: true }
+            ],
+            file: { name: `purge-${interaction.channelId}-${Date.now()}.txt`, content: transcript }
+        });
+    }
     if (!logged) {
         return interaction.editReply('logging failed. purge aborted.');
+    }
+
+    if (scoped) {
+        const state = { deleted: 0, errors: 0 };
+        let affected = 0;
+        for (const list of groups.values()) {
+            const before = state.deleted;
+            for (let i = 0; i < list.length; i += 100) {
+                await deleteUserMessages(list[0].channel, list.slice(i, i + 100), state);
+            }
+            if (state.deleted > before) affected++;
+        }
+        if (state.deleted > 0) markActed();
+        const skipped = toDelete.length - state.deleted;
+        return interaction.editReply(`purged ${state.deleted} message${state.deleted === 1 ? '' : 's'} across ${affected} channel${affected === 1 ? '' : 's'}${skipped ? `; ${skipped} skipped` : ''}.`);
     }
 
     const fourteenDaysAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
     const recent = toDelete.filter(m => m.createdTimestamp > fourteenDaysAgo);
     const old = toDelete.filter(m => m.createdTimestamp <= fourteenDaysAgo);
+    let deleted = 0;
 
-    for (let i = 0; i < recent.length; i += 100) {
-        const ids = recent.slice(i, i + 100).map(m => m.id);
-        await deleteWithPurgeLog(ids, () => interaction.channel.bulkDelete(ids));
+    const extraDelete = commandMessage && !toDeleteIds.includes(commandMessage.id) ? commandMessage : null;
+    if (extraDelete || (interaction.sourceMessage && toDeleteIds.includes(interaction.sourceMessage.id))) interaction.sourceDeleted = true;
+    const deleteCommand = () => extraDelete
+        ? deleteWithPurgeLog([extraDelete.id], () => extraDelete.delete()).catch(err => {
+            if (err?.code !== 10008) console.error('purge command delete error:', extraDelete.id, err?.code ?? '', err?.message ?? err);
+            return null;
+        })
+        : Promise.resolve(null);
+
+    if (recent.length <= 2) {
+        const [results] = await Promise.all([
+            Promise.all(recent.map(m => deleteWithPurgeLog([m.id], () => m.delete()).then(() => true, err => {
+                if (err?.code !== 10008) console.error('purge delete error:', m.id, err?.code ?? '', err?.message ?? err);
+                return false;
+            }))),
+            deleteCommand()
+        ]);
+        deleted += results.filter(Boolean).length;
+    } else {
+        const cmdDone = deleteCommand();
+        for (let i = 0; i < recent.length; i += 100) {
+            const ids = recent.slice(i, i + 100).map(m => m.id);
+            const removed = await deleteWithPurgeLog(ids, () => interaction.channel.bulkDelete(ids));
+            deleted += removed?.size ?? ids.length;
+        }
+        await cmdDone;
     }
 
     for (const m of old) {
-        await deleteWithPurgeLog([m.id], () => m.delete()).catch(() => null);
+        const ok = await deleteWithPurgeLog([m.id], () => m.delete()).then(() => true, err => {
+            if (err?.code !== 10008) console.error('purge old delete error:', m.id, err?.code ?? '', err?.message ?? err);
+            return false;
+        });
+        if (ok) deleted++;
         await new Promise(r => setTimeout(r, 1000));
     }
 
     markedpurgestarts.delete(user.id);
+    if (deleted > 0) markActed();
 
-    let result = `purged ${toDeleteIds.length} messages.`;
+    const skipped = toDeleteIds.length - deleted;
+    let result = `purged ${deleted} message${deleted === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} failed)` : ''}.`;
     if (old.length > 0) result += ` (${old.length} were over 14 days old and deleted individually, slower)`;
     return interaction.editReply(result);
 }
 
-async function fetchRangeMessages(channel, startId, endId) {
-    const collected = [];
-    let before = undefined;
-    let startFound = false, endFound = false;
-    const maxPages = 10;
+async function runRangePurge(interaction, { startId, endId, users = [], has = null, exact = false, clearMark = false }) {
+    await interaction.deferReply({ ephemeral: true });
 
-    for (let page = 0; page < maxPages; page++) {
-        const batch = await channel.messages.fetch({ limit: 100, before });
-        if (batch.size === 0) break;
-        collected.push(...batch.values());
-        startFound = collected.some(m => m.id === startId);
-        endFound = collected.some(m => m.id === endId);
-        if (startFound && endFound) break;
-        before = batch.last().id;
+    if (!interaction.channel.permissionsFor(interaction.guild.members.me).has(PermissionFlagsBits.ManageMessages)) {
+        if (clearMark) markedpurgestarts.delete(interaction.user.id);
+        return interaction.editReply('missing **Manage Messages** in this channel');
     }
 
-    return { messages: collected, startFound, endFound };
+    try {
+        const { messages: fetched, startFound, endFound, capped, timedOut } = await scopedPurge.fetchRange(interaction.channel, startId, endId);
+
+        if (capped) {
+            if (clearMark) markedpurgestarts.delete(interaction.user.id);
+            return interaction.editReply('range exceeds 10,000 messages. purge cancelled.');
+        }
+        if (timedOut) {
+            if (clearMark) markedpurgestarts.delete(interaction.user.id);
+            return interaction.editReply('range scan timed out. purge cancelled.');
+        }
+        if (!startFound || !endFound) {
+            if (clearMark) markedpurgestarts.delete(interaction.user.id);
+            return interaction.editReply('range endpoints not found. purge cancelled.');
+        }
+
+        const sorted = fetched.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0));
+        const filtered = users.length > 0 || has !== null;
+        const userIds = new Set(users.map(u => u.id));
+        const test = has !== null ? purgeKeywordMatcher(has.trim(), exact) : null;
+        const toDelete = filtered
+            ? sorted.filter(m => m.id !== interaction.sourceMessage?.id && (!userIds.size || userIds.has(m.author.id)) && (!test || test(m.content || '')))
+            : sorted;
+
+        if (!toDelete.length) {
+            if (clearMark) markedpurgestarts.delete(interaction.user.id);
+            return interaction.editReply('no matching messages in that range.');
+        }
+
+        return await executePurge(interaction, toDelete, {
+            label: filtered ? 'filtered purge range' : 'purge range',
+            detailFields: [
+                { name: 'range start', value: startId, inline: true },
+                { name: 'range end', value: endId, inline: true },
+                ...(users.length ? [{ name: 'filter', value: users.map(u => who(u)).join(', ') }] : []),
+                ...(has !== null ? [{ name: 'keyword', value: plainText(has) }, { name: 'match', value: exact ? 'whole word or phrase' : 'substring', inline: true }] : [])
+            ],
+            rangeFilter: filtered ? { users, has, exact } : null
+        });
+    } catch (error) {
+        console.error(error);
+        return interaction.editReply('failed to purge messages.');
+    }
 }
 
 const STATUSES = [
     'cooked. you? also cooked.',
     'ban roulette',
-    'mods are sleeping btw',
     'rules are a social construct (rule 4)',
     'a fight i did not start',
     'you type a paragraph then delete it',
@@ -3040,7 +3656,9 @@ const STATUSES = [
     'you\'re beautiful',
     'drink water',
     'im in your walls',
-    'free nitro (real) (no clickbait)'
+    'new year same you',
+    'delete your account',
+    'don\'t ping me'
 ];
 
 let lastStatus = -1;
@@ -3057,12 +3675,17 @@ client.once(Events.ClientReady, (readyClient) => {
     setInterval(() => rotateStatus(readyClient), 5 * 60 * 1000).unref();
     sweepPendingBans().catch(err => console.error(err));
     sweepTimedPunishments().catch(err => console.error('timed punishment sweep error:', err));
+    scheduledStore.resetStuckSending().then(() => sweepScheduledMessages()).catch(err => console.error('scheduled message sweep error:', err));
+    recoverUserPurgeCheckpoints().catch(err => console.error('user purge recovery error:', err.message));
+    setInterval(() => sweepScheduledMessages().catch(err => console.error('scheduled message sweep error:', err)), SWEEP_INTERVAL_MS).unref();
     runCatchUp().catch(err => console.error('catch-up error:', err));
     sweepRemovedGuilds().catch(err => console.error('removed guild sweep error:', err.message));
+    for (const guild of readyClient.guilds.cache.values()) inviteTracker.warmGuild(guild).catch(() => null);
 });
 
 async function handleAutocomplete(interaction) {
     if (!interaction.guild) return interaction.respond([]);
+    if (interaction.commandName === 'perms') return autocompletePermission(interaction);
     const focused = interaction.options.getFocused(true);
     const typed = String(focused.value || '').toLowerCase();
     const { commandName, guildId } = interaction;
@@ -3078,11 +3701,19 @@ async function handleAutocomplete(interaction) {
         if (custom && !presets.includes(typed)) choices.unshift({ name: custom.label, value: typed });
     } else if ((ruleCommands.includes(commandName) && focused.name === 'rule') || (commandName === 'rule' && focused.name === 'id')) {
         const serverRules = await getServerRules(guildId);
+        const hasQuery = typed.startsWith('has:') ? typed.slice(4).trim().replace(/^(["'])([\s\S]*)\1$/, '$2').trim() : null;
         choices = (ruleCommands.includes(commandName) ? ruleCitationChoices(serverRules) : serverRules)
-            .filter(r => !typed || r.id.toLowerCase().includes(typed) || (r.label || '').toLowerCase().includes(typed))
+            .filter(r => hasQuery !== null
+                ? (!hasQuery || [r.label, r.desc, r.text].some(v => v?.toLowerCase().includes(hasQuery)))
+                : (!typed || r.id.toLowerCase().includes(typed.replaceAll('.', '_')) || (r.label || '').toLowerCase().includes(typed)))
             .map(r => ({ name: `${r.id}: ${r.label}`.slice(0, 100), value: r.id }));
-        if ((commandName === 'infraction' || ruleCommands.includes(commandName)) && (!typed || 'custom'.includes(typed))) {
+        if (commandName === 'infraction' && interaction.options.getSubcommand(false) === 'edit') {
+            if (!typed || 'none'.includes(typed)) choices.unshift({ name: 'none: remove the cited rule', value: 'none' });
+        } else if (ruleCommands.includes(commandName) && (!typed || 'custom'.includes(typed))) {
             choices.unshift({ name: 'custom: no rule, just a reason', value: 'custom' });
+        }
+        if (commandName === 'rule' && interaction.options.getSubcommand(false) === 'remove' && typed && 'all'.startsWith(typed)) {
+            choices.unshift({ name: 'all: clear the rule list', value: 'all' });
         }
     } else if (commandName === 'infraction' && focused.name === 'id' && database) {
         const perms = interaction.memberPermissions;
@@ -3172,7 +3803,7 @@ function logReaction(interaction, target, emoji) {
 }
 
 const { relayCommand } = require('./relay-command');
-const { prefixTarget, readTarget, direct: directUser } = require('./prefix-target');
+const { prefixTarget, readTarget, direct: directUser, expandModerationOptions } = require('./prefix-target');
 const { replyModal, createReplies } = require('./staff-reply');
 function relayStaffCommand(interaction, sent, content) {
     return relayCommand({ interaction, sent, content, botId: client.user.id, commands: COMMAND_WORDS, getPrefix, getAliases, dispatch: handlePrefixMessage });
@@ -3204,6 +3835,9 @@ async function handleInteraction(interaction) {
     if (interaction.isChannelSelectMenu?.() && interaction.customId.startsWith('forwardpick:')) return;
     if (interaction.isButton?.() && interaction.customId.startsWith('suggest_')) return;
     if (interaction.isAutocomplete?.()) return handleAutocomplete(interaction).catch(() => interaction.respond([]).catch(() => null));
+    if (!interaction.guildId && interaction.isButton?.() && interaction.customId.startsWith('an:')) return handleAntiNukeButton(interaction);
+    if (interaction.isButton?.() && interaction.customId.startsWith('vkb:')) return handleVanguardKickBot(interaction);
+    if (interaction.isButton?.() && interaction.customId.startsWith('vdw:')) return handleVanguardDeleteWebhook(interaction);
     if (!interaction.guildId && interaction.isButton?.() && /^dminvite:\d+$/.test(interaction.customId)) {
         const guild = client.guilds.cache.get(interaction.customId.split(':')[1]);
         const code = guild?.available && guild.vanityURLCode;
@@ -3213,12 +3847,17 @@ async function handleInteraction(interaction) {
         });
     }
     if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appeal|appealnext|appealmodal):/.test(interaction.customId)) return handleAppealStart(interaction);
-    if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appealdecide|appealdeny):/.test(interaction.customId)) return handleAppealDecision(interaction);
+    if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^(appealdecide|appealaccept|appealdeny):/.test(interaction.customId)) return handleAppealDecision(interaction);
     if (interaction.isButton?.() && interaction.customId.startsWith('appealreview:')) return reviewAppealCase(interaction);
     if ((interaction.isButton?.() || interaction.isStringSelectMenu?.()) && /^(pmwhere|pmallow|pmdeny|pmapply|pmclear|pmcancel)(:|$)/.test(interaction.customId)) return handlePermsComponent(interaction);
-    if ((interaction.isButton?.() || interaction.isModalSubmit?.() || interaction.isStringSelectMenu?.()) && /^(mmopen|mmopenpick|mmcancel|mmcloseask|mmcloseyes|mmswitch|mmview|mmignore|mmreply|mmreplymodal|mmclaim|mmclose|mmclosemodal)(:|$)/.test(interaction.customId)) return handleModmailComponent(interaction);
+    if ((interaction.isButton?.() || interaction.isStringSelectMenu?.()) && /^pc(all|apply|pick|prev|next|cancel|undo):/.test(interaction.customId)) return permissionTools.component(interaction);
+    if ((interaction.isButton?.() || interaction.isModalSubmit?.()) && /^hp:(edit|modal)$/.test(interaction.customId)) return handleHoneypotCustomize(interaction);
+    if ((interaction.isButton?.() || interaction.isModalSubmit?.() || interaction.isStringSelectMenu?.()) && /^(mmopen|mmopenpick|mmcancel|mmcloseask|mmcloseyes|mmswitch|mmview|mmignore|mmreply|mmreplymodal|mmclaim|mmclose|mmclosemodal|mmpanel)(:|$)/.test(interaction.customId)) return handleModmailComponent(interaction);
+    if ((interaction.isButton?.() || interaction.isStringSelectMenu?.()) && interaction.customId.startsWith('rr:')) return handleReactionRoleInteraction(interaction, ReactionRole);
+    if (interaction.isModalSubmit?.() && interaction.customId === 'wl:modal') return handleWelcomeModal(interaction);
     if (interaction.isChatInputCommand?.() && !interaction.guild && interaction.commandName === 'modmail') return runDmModmail(interaction);
 
+    if (interaction.guild && interaction.user && !interaction.user.bot) warmAvatars(interaction.user, interaction.member);
     if (!interaction.guild) {
         return interaction.reply({ content: 'okite is a server-only utility.', ephemeral: true });
     }
@@ -3239,6 +3878,36 @@ async function handleInteraction(interaction) {
         return interaction.editReply(page).catch(err => console.error('cases page error:', err.message));
     }
     if (interaction.isButton?.() && interaction.customId.startsWith('rolespage:')) return interaction.update(await renderRoles(interaction.guild, Number(interaction.customId.split(':')[1]) || 0));
+    if (interaction.isButton?.() && interaction.customId.startsWith('avdel:')) {
+        const [, requesterId, targetId] = interaction.customId.split(':');
+        const allowed = isMod || interaction.user.id === interaction.guild.ownerId || interaction.user.id === requesterId || interaction.user.id === targetId;
+        if (!allowed) return interaction.reply({ content: 'only the requester, target, or mods can remove this.', ephemeral: true });
+        await interaction.message?.delete?.().catch(() => null);
+        if (!interaction.replied && !interaction.deferred) return interaction.deferUpdate().catch(() => null);
+        return null;
+    }
+    if (interaction.isButton?.() && interaction.customId.startsWith('schedcancel:')) {
+        if (!perms?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: 'requires **Administrator**.', ephemeral: true });
+        const schedId = interaction.customId.slice('schedcancel:'.length);
+        const canceled = await scheduledStore.cancel(interaction.guildId, schedId).catch(() => null);
+        if (!canceled) return interaction.reply({ content: 'that scheduled message is no longer pending.', ephemeral: true });
+        deleteScheduledFiles(SCHEDULED_DIR, canceled.id);
+        logInBackground(interaction.guild, {
+            title: 'scheduled message canceled',
+            kind: 'moderation',
+            color: COLORS.info,
+            fields: [
+                { name: 'id', value: `\`${canceled.id.slice(0, 8)}\``, inline: true },
+                { name: 'channel', value: `<#${canceled.channel_id}>`, inline: true },
+                { name: 'moderator', value: who(interaction.user), inline: true },
+                { name: 'message', value: canceled.content ? clip(canceled.content, 1000) : '' }
+            ]
+        });
+        const disabledRow = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`schedcancel:${canceled.id}`).setLabel('Canceled').setStyle(ButtonStyle.Secondary).setDisabled(true)
+        );
+        return interaction.update({ content: `canceled scheduled message \`${canceled.id.slice(0, 8)}\` for <#${canceled.channel_id}>.`, components: [disabledRow] });
+    }
 
     if (interaction.isChatInputCommand()) {
         const { commandName, options, guildId } = interaction;
@@ -3253,7 +3922,7 @@ async function handleInteraction(interaction) {
             const sub = options.getSubcommand();
             const current = await getPrefix(guildId);
             if (sub === 'show') {
-                return interaction.reply({ content: `the prefix is \`${current}\`. change it with \`/prefix set\` or \`/prefix reset\`.`, ephemeral: true });
+                return interaction.reply({ content: `prefix: \`${current}\`.`, ephemeral: true });
             }
 
             const wanted = options.getString('prefix');
@@ -3281,7 +3950,7 @@ async function handleInteraction(interaction) {
             const wanted = options.getBoolean('enabled');
             const current = await getAutoPurge(guildId);
             if (!target || wanted === null || wanted === undefined) {
-                return interaction.reply({ content: `**auto-purge settings**\n**commands**: ${current.commands ? 'on' : 'off'} (delete the prefix command and the bot's reply right after it runs)\n**parent**: ${current.parent ? 'on' : 'off'} (delete the message being cited or infractioned once it is logged)\n**result**: ${current.result ? 'on' : 'off'} (delete the bot's purge result reply a few seconds after a purge)\nchange one with \`/autopurge target:<commands|parent|result> enabled:<true|false>\`.`, ephemeral: true });
+                return interaction.reply({ content: `**auto-purge**\ncommands: **${current.commands ? 'on' : 'off'}** / parent: **${current.parent ? 'on' : 'off'}** / result: **${current.result ? 'on' : 'off'}**\n\`commands\` — prefix command + reply; \`parent\` — cited/infractioned message; \`result\` — purge reply (5s).`, ephemeral: true });
             }
             if (Boolean(current[target]) === wanted) return alreadySet(interaction, `auto-purge **${target}** is already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, target, wanted);
@@ -3302,7 +3971,7 @@ async function handleInteraction(interaction) {
             const wanted = options.getBoolean('enabled');
             const current = (await getAutoPurge(guildId)).correct;
             if (wanted === null || wanted === undefined) {
-                return interaction.reply({ content: `autocorrect is **${current ? 'on' : 'off'}**. when on, a mistyped prefix command that can only mean one thing runs anyway (for example \`!infractions view\` or \`!purg 5\`); if it could mean several, okite asks which. only command words are corrected, never users, rules, ids or reasons. change it with \`/autocorrect enabled:true|false\`.`, ephemeral: true });
+                return interaction.reply({ content: `autocorrect: **${current ? 'on' : 'off'}** (command/subcommand words only).`, ephemeral: true });
             }
             if (Boolean(current) === wanted) return alreadySet(interaction, `autocorrect is already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'correct', wanted);
@@ -3323,7 +3992,7 @@ async function handleInteraction(interaction) {
             const wanted = options.getBoolean('enabled');
             const current = (await getAutoPurge(guildId)).requireRule;
             if (wanted === null || wanted === undefined) {
-                return interaction.reply({ content: `requiring a rule is **${current ? 'on' : 'off'}**. when on, ban, kick, softban, mute and infraction add need a rule id (or \`custom\` with a reason); when off, a rule is optional and no rule is recorded as custom.`, ephemeral: true });
+                return interaction.reply({ content: `require rule: **${current ? 'on' : 'off'}** (rule id or custom required on mod actions).`, ephemeral: true });
             }
             if (Boolean(current) === wanted) return alreadySet(interaction, `requiring a rule is already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'rule', wanted);
@@ -3344,9 +4013,9 @@ async function handleInteraction(interaction) {
             const wanted = options.getBoolean('enabled');
             const days = options.getInteger('days');
             const current = await getAutoPurge(guildId);
-            const describe = (on, d) => `ban cleanup is **${on ? 'on' : 'off'}**${on ? `, covering the last **${d} day${d === 1 ? '' : 's'}**` : ''}.`;
+            const describe = (on, d) => `ban cleanup: **${on ? 'on' : 'off'}**${on ? ` (${d}d transcript + archive, then delete)` : ' (messages stay pending save prompt)'}.`;
             if ((wanted === null || wanted === undefined) && !days) {
-                return interaction.reply({ content: `${describe(current.banCleanup, current.banCleanupDays)} when on (the default), a ban or softban builds a transcript and archives the attachments in the log channel from that many days of messages in every channel, then deletes those messages from chat. when off, their messages stay until staff answer the save prompt.`, ephemeral: true });
+                return interaction.reply({ content: describe(current.banCleanup, current.banCleanupDays), ephemeral: true });
             }
             if (wanted !== null && wanted !== undefined) await setAutoPurge(guildId, 'bancleanup', wanted);
             if (days) await setAutoPurge(guildId, 'bancleanupdays', days);
@@ -3369,7 +4038,7 @@ async function handleInteraction(interaction) {
             const wanted = options.getBoolean('enabled');
             const current = (await getAutoPurge(guildId)).messageLogs;
             if (wanted === null || wanted === undefined) {
-                return interaction.reply({ content: `message logs are **${current ? 'on' : 'off'}**. when on, okite caches messages for ${CACHE_DAYS} days for edit and delete logs. the separate ban transcript index lasts 7 days. logging is off by default.`, ephemeral: true });
+                return interaction.reply({ content: `message logs: **${current ? 'on' : 'off'}** (${CACHE_DAYS}d cache / 7d ban index).`, ephemeral: true });
             }
             if (Boolean(current) === wanted) return alreadySet(interaction, `message logs are already **${wanted ? 'on' : 'off'}**.`);
             await setAutoPurge(guildId, 'messagelogs', wanted);
@@ -3419,9 +4088,11 @@ async function handleInteraction(interaction) {
             const enabled = options.getBoolean('enabled') ?? null;
             const channels = options.getInteger('channels') ?? null;
             const seconds = options.getInteger('seconds') ?? null;
+            const minChars = options.getInteger('minchars') ?? null;
             const mute = options.getString('mute') ?? null;
             const action = options.getString('action') ?? null;
-            if (enabled === null && channels === null && seconds === null && mute === null && action === null) return interaction.reply({ content: describeExtras.watchdog(current), ephemeral: true });
+            const pingModRole = options.getBoolean('pingmodrole') ?? null;
+            if (enabled === null && channels === null && seconds === null && minChars === null && mute === null && action === null && pingModRole === null) return interaction.reply({ content: describeExtras.watchdog(current), ephemeral: true });
             if (action && !WATCHDOG_ACTIONS.includes(action)) return interaction.reply({ content: 'the action is `mute`, `softban`, `kick` or `ban`.', ephemeral: true });
             const muteLength = mute ? parseDuration(mute) : null;
             const banning = (action ?? current.action) === 'ban';
@@ -3432,18 +4103,20 @@ async function handleInteraction(interaction) {
             if (enabled !== null) update.watchdogEnabled = enabled;
             if (channels !== null) update.watchdogChannels = Math.min(10, Math.max(2, channels));
             if (seconds !== null) update.watchdogSeconds = Math.min(300, Math.max(5, seconds));
+            if (minChars !== null) update.watchdogMinChars = Math.min(200, Math.max(1, minChars));
             if (muteLength) update.watchdogMute = mute.trim().toLowerCase();
             if (action) update.watchdogAction = action;
+            if (pingModRole !== null) update.watchdogPingModRole = pingModRole;
             await setExtras(guildId, update);
             const now = (await getExtras(guildId)).watchdog;
-            if (sameSetting(current, now)) return alreadySet(interaction, channels === null && seconds === null && mute === null && action === null ? `watchdog is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeExtras.watchdog(now)}`);
+            if (sameSetting(current, now)) return alreadySet(interaction, channels === null && seconds === null && minChars === null && mute === null && action === null && pingModRole === null ? `watchdog is already **${now.enabled ? 'on' : 'off'}**.` : `already set; ${describeExtras.watchdog(now)}`);
             logInBackground(interaction.guild, {
                 title: 'watchdog changed',
                 kind: 'server',
                 fields: [
                     { name: 'moderator', value: who(interaction.user), inline: true },
-                    { name: 'before', value: current.enabled ? `on / ${current.channels} channels / ${current.seconds}s / ${current.mute}` : 'off', inline: true },
-                    { name: 'now', value: now.enabled ? `on / ${now.channels} channels / ${now.seconds}s / ${now.mute}` : 'off', inline: true }
+                    { name: 'before', value: current.enabled ? `on / ${current.channels}ch / ${current.seconds}s / min ${current.minChars}ch / ${current.mute}` : 'off', inline: true },
+                    { name: 'now', value: now.enabled ? `on / ${now.channels}ch / ${now.seconds}s / min ${now.minChars}ch / ${now.mute}` : 'off', inline: true }
                 ]
             });
             return interaction.reply({ content: describeExtras.watchdog(now), ephemeral: true });
@@ -3453,34 +4126,58 @@ async function handleInteraction(interaction) {
             const current = (await getExtras(guildId)).honeypot;
             const channel = options.getChannel('channel') ?? null;
             const action = options.getString('action') ?? null;
-            const off = options.getBoolean('off') ?? false;
+            const off = options.getBoolean('off') ?? null;
             const invite = options.getBoolean('invite') ?? null;
-            if (!channel && !action && !off && invite === null) return interaction.reply({ content: describeExtras.honeypot(current), ephemeral: true });
+            const customize = options.getBoolean('customize') ?? false;
+            if (customize) {
+                if (typeof interaction.showModal === 'function') return interaction.showModal(honeypotCustomizeModal(current));
+                const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('hp:edit').setLabel('Customize Honeypot').setStyle(ButtonStyle.Primary));
+                return interaction.reply({ content: 'click below to edit the decoy header and text:', components: [row], ephemeral: true });
+            }
+            if (!channel && !action && off === null && invite === null) return interaction.reply({ content: describeExtras.honeypot(current), ephemeral: true });
             if (action && !['softban', 'ban', 'mute'].includes(action)) return interaction.reply({ content: 'the action is `softban`, `ban` or `mute`.', ephemeral: true });
             if (channel && !channel.isTextBased?.()) return interaction.reply({ content: 'the honeypot has to be a text channel.', ephemeral: true });
-            const update = off ? { honeypotChannelId: null } : {};
-            if (!off && channel) update.honeypotChannelId = channel.id;
-            if (!off && action) update.honeypotAction = action;
-            if (!off && invite !== null) update.honeypotInvite = invite;
+            if (off === false && !channel && !current.channelId) return interaction.reply({ content: 'set a decoy channel first (`/honeypot channel:#channel`).', ephemeral: true });
+            const update = off === true ? { honeypotEnabled: false, honeypotMessageId: null } : {};
+            if (off !== true && channel) {
+                update.honeypotChannelId = channel.id;
+                update.honeypotEnabled = true;
+            }
+            if (off === false) update.honeypotEnabled = true;
+            if (off !== true && action) update.honeypotAction = action;
+            if (off !== true && invite !== null) update.honeypotInvite = invite;
+            if (off !== true && channel && current.channelId && channel.id !== current.channelId) update.honeypotMessageId = null;
+            if (off === true && current.channelId && current.messageId) {
+                const oldCh = interaction.guild.channels.cache.get(current.channelId) ?? await interaction.guild.channels.fetch(current.channelId).catch(() => null);
+                if (oldCh?.messages) await oldCh.messages.delete(current.messageId).catch(() => null);
+            }
             await setExtras(guildId, update);
             const now = (await getExtras(guildId)).honeypot;
-            if (sameSetting(current, now)) return alreadySet(interaction, `already set. ${describeExtras.honeypot(now)}`);
+            if (off !== true && channel && current.channelId && channel.id !== current.channelId && current.messageId) {
+                const oldCh = interaction.guild.channels.cache.get(current.channelId) ?? await interaction.guild.channels.fetch(current.channelId).catch(() => null);
+                if (oldCh?.messages) await oldCh.messages.delete(current.messageId).catch(() => null);
+            }
+            const restored = now.enabled && now.channelId && (channel || off === false);
+            if (now.enabled && now.channelId) await syncHoneypotCard(interaction.guild, now, { repost: true }).catch(() => null);
+            if (sameSetting(current, now) && !restored) return alreadySet(interaction, `already set. ${describeExtras.honeypot(now)}`);
             const me = interaction.guild.members.me;
-            const target = now.channelId ? interaction.guild.channels.cache.get(now.channelId) : null;
+            const target = now.enabled && now.channelId ? (interaction.guild.channels.cache.get(now.channelId) ?? await interaction.guild.channels.fetch(now.channelId).catch(() => null)) : null;
             const missing = [];
             if (target && !target.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ManageMessages])) missing.push('View Channel and Manage Messages in that channel');
             if (target && now.action !== 'mute' && !me.permissions.has(PermissionFlagsBits.BanMembers)) missing.push('Ban Members');
             if (target && now.action === 'mute' && !me.permissions.has(PermissionFlagsBits.ModerateMembers)) missing.push('Timeout Members');
             if (target && now.action === 'softban' && now.invite && !me.permissions.has(PermissionFlagsBits.CreateInstantInvite)) missing.push('Create Invite');
-            logInBackground(interaction.guild, {
-                title: 'honeypot changed',
-                kind: 'server',
-                fields: [
-                    { name: 'moderator', value: who(interaction.user), inline: true },
-                    { name: 'before', value: current.channelId ? `<#${current.channelId}> / ${current.action}` : 'off', inline: true },
-                    { name: 'now', value: now.channelId ? `<#${now.channelId}> / ${now.action}` : 'off', inline: true }
-                ]
-            });
+            if (!sameSetting(current, now)) {
+                logInBackground(interaction.guild, {
+                    title: 'honeypot changed',
+                    kind: 'server',
+                    fields: [
+                        { name: 'moderator', value: who(interaction.user), inline: true },
+                        { name: 'before', value: current.enabled && current.channelId ? `<#${current.channelId}> / ${current.action}` : 'off', inline: true },
+                        { name: 'now', value: now.enabled && now.channelId ? `<#${now.channelId}> / ${now.action}` : 'off', inline: true }
+                    ]
+                });
+            }
             return interaction.reply({ content: `${describeExtras.honeypot(now)}${missing.length ? `\nmissing ${missing.join(', ')}; inactive until granted` : ''}`, ephemeral: true });
         }
 
@@ -3505,10 +4202,12 @@ async function handleInteraction(interaction) {
         }
 
         if (commandName === 'role') {
-            if (!perms?.has(PermissionFlagsBits.ManageRoles) && !perms?.has(PermissionFlagsBits.Administrator)) {
+            const sub = options.getSubcommand();
+            const hasNativeRole = perms?.has(PermissionFlagsBits.ManageRoles) || perms?.has(PermissionFlagsBits.Administrator);
+            const canProxyRole = sub !== 'create' && await canUseProxyMod(interaction.guild, interaction.member);
+            if (!hasNativeRole && !canProxyRole) {
                 return interaction.reply({ content: 'missing permission: **Manage Roles**', ephemeral: true });
             }
-            const sub = options.getSubcommand();
             const guild = interaction.guild;
             const me = guild.members.me;
             if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) return interaction.reply({ content: 'okite needs **Manage Roles** for this.', ephemeral: true });
@@ -3540,6 +4239,10 @@ async function handleInteraction(interaction) {
             if (role.managed) return interaction.reply({ content: `<@&${role.id}> belongs to a bot or integration, so it can't be given or taken by hand.`, ephemeral: true, allowedMentions: { parse: [] } });
             if (me.roles.highest.comparePositionTo(role) <= 0) return interaction.reply({ content: `<@&${role.id}> is at or above okite's top role`, ephemeral: true, allowedMentions: { parse: [] } });
             if (!isOwner && interaction.member.roles.highest.comparePositionTo(role) <= 0) return interaction.reply({ content: `<@&${role.id}> is as high as your top role or higher.`, ephemeral: true, allowedMentions: { parse: [] } });
+            const guildModCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guildId) : config;
+            if (!isOwner && !perms.has(PermissionFlagsBits.Administrator) && guildModCfg?.modRoleId && role.id === guildModCfg.modRoleId) {
+                return interaction.reply({ content: 'mod role requires an admin.', ephemeral: true });
+            }
             const lacking = perms.missing(role.permissions);
             if (!isOwner && !perms.has(PermissionFlagsBits.Administrator) && lacking.length) {
                 return interaction.reply({ content: `<@&${role.id}> has permissions you don't have (${lacking.slice(0, 4).map(p => p.replace(/([a-z])([A-Z])/g, '$1 $2')).join(', ')}), so you can't hand it out.`, ephemeral: true, allowedMentions: { parse: [] } });
@@ -3599,7 +4302,7 @@ async function handleInteraction(interaction) {
                 if (!user) return interaction.reply({ content: 'name a user.', ephemeral: true });
                 update.appealBlocked = sub === 'block' ? [...new Set([...current.blocked, user.id])] : current.blocked.filter(id => id !== user.id);
             } else if (sub === 'remove') {
-                if (!current.custom) return interaction.reply({ content: 'these are the default questions. add your own with `/appeals add` and they replace the defaults.', ephemeral: true });
+                if (!current.custom) return interaction.reply({ content: 'using default questions (custom questions replace them).', ephemeral: true });
                 const list = [...current.questions];
                 const n = options.getInteger('number');
                 if (!Number.isInteger(n) || n < 1 || n > list.length) return interaction.reply({ content: `pick a number from 1 to ${list.length}.`, ephemeral: true });
@@ -3678,7 +4381,9 @@ async function handleInteraction(interaction) {
         }
 
         if (commandName === 'help') {
-            if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
+            if (!isMod && !(await canUseProxyMod(interaction.guild, interaction.member))) {
+                return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
+            }
             return interaction.reply({ ...renderHelp(await getPrefix(guildId), options.getString('command'), await getAliases(guildId)), ephemeral: true });
         }
 
@@ -3736,11 +4441,14 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'logchannels') {
             const guildConfig = process.env.MONGODB_URI ? await Guild.findOne({ guildId }) : null;
-            const lines = Object.keys(LOG_KINDS).map(kind => {
-                const { id, type } = logDestination(kind, guildConfig);
-                const shown = id ? `<#${id}>${type === kind ? '' : ` (uses ${type})`}` : 'not set (falls back to a channel named logs or mod-logs)';
-                return `**${kind}**: ${shown}`;
-            });
+            const isAdmin = interaction.user.id === interaction.guild.ownerId || interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+            const lines = Object.keys(LOG_KINDS)
+                .filter(kind => kind !== 'blackbox' || isAdmin)
+                .map(kind => {
+                    const { id, type } = logDestination(kind, guildConfig);
+                    const shown = id ? `<#${id}>${type === kind ? '' : ` (→ ${type})`}` : (kind === 'blackbox' ? 'unset (no fallback)' : 'unset (fallback: #logs / #mod-logs)');
+                    return `**${kind}**: ${shown}`;
+                });
             return interaction.reply({ content: lines.join('\n'), ephemeral: true });
         }
 
@@ -3749,6 +4457,9 @@ async function handleInteraction(interaction) {
             const reset = options.getBoolean('reset') ?? false;
             const kind = options.getString('type') || 'general';
             const key = LOG_KINDS[kind];
+            if (kind === 'blackbox' && interaction.user.id !== interaction.guild.ownerId && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+                return interaction.reply({ content: 'admin required for `blackbox`.', ephemeral: true });
+            }
             if (!reset && !channel) {
                 return interaction.reply({ content: 'pick a channel, or set `reset` to clear this log type.', ephemeral: true });
             }
@@ -3770,84 +4481,59 @@ async function handleInteraction(interaction) {
                 config[key] = value;
                 fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
             }
-            const fallback = kind === 'purge' ? 'messages, then general' : kind === 'general' ? 'a channel named logs or mod-logs' : 'general';
+            const privacyWarn = kind === 'blackbox' && !reset && !isAdminOnlyChannel(channel) ? '\nwarning: channel not admin-only' : '';
+            const fallback = kind === 'blackbox' ? 'nothing (no fallback)' : kind === 'purge' ? 'messages, then general' : kind === 'general' ? 'a channel named logs or mod-logs' : 'general';
             const replied = reset
-                ? interaction.reply({ content: `${kind} log channel cleared (falls back to ${fallback}).`, ephemeral: true })
-                : interaction.reply({ content: `${kind} log channel set to <#${channel.id}>.${kind === 'general' ? '' : ` (falls back to ${fallback} if unset)`}`, ephemeral: true });
-            sendLog(interaction.guild, {
-                title: reset ? `${kind} log channel cleared` : `${kind} log channel changed`,
-                kind: 'server',
-                fields: [
-                    { name: 'moderator', value: who(interaction.user), inline: true },
-                    { name: 'type', value: kind, inline: true },
-                    { name: reset ? 'now' : 'new channel', value: reset ? (kind === 'general' ? 'cleared' : 'uses general') : `<#${channel.id}>`, inline: true }
-                ]
-            }).catch(err => console.error('log write error:', err));
+                ? interaction.reply({ content: `${kind} log channel cleared${kind === 'blackbox' ? '.' : ` (falls back to ${fallback}).`}`, ephemeral: true })
+                : interaction.reply({ content: `${kind} log channel set to <#${channel.id}>.${kind === 'general' || kind === 'blackbox' ? '' : ` (falls back to ${fallback} if unset)`}${privacyWarn}`, ephemeral: true });
+            if (kind !== 'blackbox') {
+                sendLog(interaction.guild, {
+                    title: reset ? `${kind} log channel cleared` : `${kind} log channel changed`,
+                    kind: 'server',
+                    fields: [
+                        { name: 'moderator', value: who(interaction.user), inline: true },
+                        { name: 'type', value: kind, inline: true },
+                        { name: reset ? 'now' : 'new channel', value: reset ? (kind === 'general' ? 'cleared' : 'uses general') : `<#${channel.id}>`, inline: true }
+                    ]
+                }).catch(err => console.error('log write error:', err));
+            }
             return replied;
         }
 
         if (commandName === 'rule') {
             const subcommand = options.getSubcommand();
 
-            if (!process.env.MONGODB_URI && subcommand !== 'list') {
+            if (subcommand === 'setup') return setupRuleChannel(interaction);
+
+            if (!process.env.MONGODB_URI && subcommand !== 'list' && subcommand !== 'export') {
                 return interaction.reply({ content: 'rules need a database. set `MONGODB_URI` on this instance.', ephemeral: true });
             }
 
-            if (subcommand === 'add') {
-                const modal = new ModalBuilder()
-                    .setCustomId('rule_add_modal')
-                    .setTitle('Add Server Rule');
+            if (subcommand === 'add') return interaction.showModal(buildRuleModal());
 
-                const idInput = new TextInputBuilder()
-                    .setCustomId('rule_id')
-                    .setLabel('Rule ID (e.g. r1)')
-                    .setStyle(TextInputStyle.Short)
-                    .setPlaceholder('r1')
-                    .setRequired(true);
-
-                const labelInput = new TextInputBuilder()
-                    .setCustomId('rule_label')
-                    .setLabel('Rule Label / Title')
-                    .setStyle(TextInputStyle.Short)
-                    .setPlaceholder('Rule 1: Civility Rule')
-                    .setRequired(true);
-
-                const descInput = new TextInputBuilder()
-                    .setCustomId('rule_desc')
-                    .setLabel('Short Description (dropdown hover)')
-                    .setStyle(TextInputStyle.Short)
-                    .setPlaceholder('Be kind and respectful')
-                    .setRequired(true);
-
-                const textInput = new TextInputBuilder()
-                    .setCustomId('rule_text')
-                    .setLabel('Full Rule Text (markdown supported)')
-                    .setStyle(TextInputStyle.Paragraph)
-                    .setPlaceholder('>>> **Rule #1**\nBe kind and helpful...')
-                    .setRequired(true);
-
-                modal.addComponents(
-                    new ActionRowBuilder().addComponents(idInput),
-                    new ActionRowBuilder().addComponents(labelInput),
-                    new ActionRowBuilder().addComponents(descInput),
-                    new ActionRowBuilder().addComponents(textInput)
-                );
-
-                return interaction.showModal(modal);
+            if (subcommand === 'edit') {
+                const typed = options.getString('id', true).trim();
+                const all = await getServerRules(guildId);
+                const selectedId = matchRule(all, typed).rule?.id;
+                const rule = all.find(r => r.id === selectedId);
+                if (!rule) return interaction.reply({ content: 'rule not found.', flags: MessageFlags.Ephemeral });
+                return interaction.showModal(buildRuleModal(rule));
             }
 
             if (subcommand === 'remove') {
-                const targetId = options.getString('id');
-                const guildConfig = await Guild.findOne({ guildId });
-
-                if (!guildConfig || !guildConfig.rules.some(r => r.id === targetId)) {
-                    return interaction.reply({ content: `rule \`${targetId}\` not found in database.`, ephemeral: true });
+                const targetId = options.getString('id', true).trim();
+                const clear = targetId.toLowerCase() === 'all';
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+                await initializeServerRules(guildId);
+                if (clear) {
+                    await Guild.updateOne({ guildId }, { $set: { rules: [], rulesConfigured: true } });
+                } else {
+                    const id = exactRuleId(targetId);
+                    const removed = await Guild.updateOne({ guildId, 'rules.id': id }, { $pull: { rules: { id } }, $set: { rulesConfigured: true } });
+                    if (!removed.modifiedCount) return interaction.editReply('rule not found.');
                 }
-
-                guildConfig.rules = guildConfig.rules.filter(r => r.id !== targetId);
-                await guildConfig.save();
                 logInBackground(interaction.guild, {
-                    title: 'rule removed',
+                    title: clear ? 'rules cleared' : 'rule removed',
                     kind: 'server',
                     color: COLORS.danger,
                     fields: [
@@ -3855,7 +4541,34 @@ async function handleInteraction(interaction) {
                         { name: 'rule id', value: `\`${targetId}\``, inline: true }
                     ]
                 });
-                return interaction.reply({ content: `removed rule \`${targetId}\`.`, ephemeral: true });
+                const suffix = await syncRuleChannels(interaction.guild);
+                return interaction.editReply({ content: `${clear ? 'cleared all rules.' : `removed rule \`${targetId}\`.`}${suffix}`, allowedMentions: { parse: [] } });
+            }
+
+            if (subcommand === 'export') {
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+                const file = new AttachmentBuilder(Buffer.from(exportRules(await getServerRules(guildId))), { name: 'rules.json' });
+                return interaction.editReply({ content: 'import with `/rule import`.', files: [file] });
+            }
+
+            if (subcommand === 'import') {
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+                const { text, error } = await readConfigAttachment(options.getAttachment('file', true), MAX_RULE_CONFIG_BYTES);
+                if (error) return interaction.editReply(error);
+                let additions;
+                try {
+                    additions = importRules(text);
+                } catch (err) {
+                    return interaction.editReply(err instanceof SyntaxError ? 'invalid rules JSON.' : err.message);
+                }
+                if (!additions.length) return interaction.editReply('no rules to import.');
+                if (!(await appendServerRules(guildId, additions))) return interaction.editReply('a rule ID already exists. no rules imported.');
+                logInBackground(interaction.guild, {
+                    title: 'rules imported', kind: 'server',
+                    fields: [{ name: 'moderator', value: who(interaction.user) }, { name: 'rules added', value: String(additions.length) }]
+                });
+                const suffix = await syncRuleChannels(interaction.guild);
+                return interaction.editReply(`imported ${additions.length} ${additions.length === 1 ? 'rule' : 'rules'}.${suffix}`);
             }
 
             if (subcommand === 'list') {
@@ -3954,8 +4667,9 @@ async function handleInteraction(interaction) {
 
         if (commandName === 'sendmessage') {
             if (!perms?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: 'requires **Administrator**.', ephemeral: true });
-            const channel = options.getChannel('channel');
+            const channel = options.getChannel('channel') ?? interaction.channel;
             const content = options.getString('message');
+            const scheduleRaw = options.getString('schedule');
             const files = RELAY_FILE_SLOTS.map(slot => options.getAttachment(slot)).filter(Boolean);
             if (!channel?.isTextBased?.() || (!content?.trim() && !files.length)) return interaction.reply({ content: 'give a text channel and a message or a file.', ephemeral: true });
             const theirs = channel.permissionsFor(interaction.member);
@@ -3969,6 +4683,60 @@ async function handleInteraction(interaction) {
             const total = files.reduce((n, f) => n + (f.size || 0), 0);
             if (total > limit) return interaction.reply({ content: `those files add up to ${formatSize(total)}, over this server's upload limit of ${formatSize(limit)}.`, ephemeral: true });
             if (files.some(f => !/^(cdn\.discordapp\.com|media\.discordapp\.net)$/.test(new URL(f.url).hostname))) return interaction.reply({ content: 'those attachments are not on discord\'s cdn, so okite won\'t relay them.', ephemeral: true });
+            if (scheduleRaw !== null && scheduleRaw !== undefined && String(scheduleRaw).trim()) {
+                const pendingCount = await scheduledStore.countPending(guildId).catch(() => 0);
+                if (pendingCount >= MAX_PENDING_PER_GUILD) {
+                    return interaction.reply({ content: `limit reached: max ${MAX_PENDING_PER_GUILD} pending scheduled messages per server. cancel one with \`/scheduled cancel\`.`, ephemeral: true });
+                }
+                const zone = await getTimezone(guildId);
+                const parsed = parseScheduleTime(scheduleRaw, { zone, parseTimezone });
+                if (parsed.error) return interaction.reply({ content: parsed.error, ephemeral: true });
+                await interaction.deferReply({ ephemeral: true });
+                const id = require('node:crypto').randomUUID();
+                let savedFiles = [];
+                try {
+                    savedFiles = await saveScheduledFiles(SCHEDULED_DIR, id, files, fetchAttachment);
+                } catch (err) {
+                    return interaction.editReply(`attachment store failed: ${err.message}`);
+                }
+                try {
+                    await scheduledStore.create({
+                        id,
+                        guild_id: guildId,
+                        channel_id: channel.id,
+                        author_id: interaction.user.id,
+                        content: content?.trim() ? content.slice(0, 2000) : null,
+                        files: savedFiles,
+                        send_at: parsed.date.toISOString()
+                    });
+                } catch (err) {
+                    deleteScheduledFiles(SCHEDULED_DIR, id);
+                    return interaction.editReply('couldn\'t save that scheduled message.');
+                }
+                const wantsPing = /@(everyone|here)\b/.test(content || '');
+                const canPing = wantsPing && channel.permissionsFor(interaction.guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
+                const pingNote = !wantsPing || canPing ? '' : ' note: okite currently lacks Mention Everyone there.';
+                logInBackground(interaction.guild, {
+                    title: 'message scheduled by okite',
+                    kind: 'moderation',
+                    color: COLORS.info,
+                    fields: [
+                        { name: 'id', value: `\`${id.slice(0, 8)}\``, inline: true },
+                        { name: 'channel', value: `<#${channel.id}>`, inline: true },
+                        { name: 'moderator', value: who(interaction.user), inline: true },
+                        { name: 'send at', value: `<t:${parsed.unix}:F> (<t:${parsed.unix}:R>)` },
+                        { name: 'message', value: content?.trim() ? clip(content, 1000) : '' },
+                        { name: 'files', value: savedFiles.map(describeAttachment).join('\n') }
+                    ]
+                });
+                const row = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(`schedcancel:${id}`).setLabel('Cancel').setStyle(ButtonStyle.Danger)
+                );
+                return interaction.editReply({
+                    content: `scheduled \`${id.slice(0, 8)}\` in <#${channel.id}> for <t:${parsed.unix}:F> (<t:${parsed.unix}:R>)${savedFiles.length ? ` with ${savedFiles.length} file${savedFiles.length === 1 ? '' : 's'}` : ''}.${pingNote}`,
+                    components: [row]
+                });
+            }
             await interaction.deferReply({ ephemeral: true });
             const wantsPing = /@(everyone|here)\b/.test(content || '');
             const canPing = wantsPing && channel.permissionsFor(interaction.guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
@@ -4004,6 +4772,9 @@ async function handleInteraction(interaction) {
 
             if (!targetChannel.isTextBased()) {
                 return interaction.reply({ content: 'target must be a text channel.', ephemeral: true });
+            }
+            if (!isLocking && await isSealedLogChannel(guildId, targetChannel.id, perms)) {
+                return interaction.reply({ content: 'log channels are sealed. admin required.', ephemeral: true });
             }
 
             await interaction.deferReply({ ephemeral: true });
@@ -4118,7 +4889,9 @@ async function handleInteraction(interaction) {
 
         if (MOD_ACTIONS[commandName]) {
             const spec = MOD_ACTIONS[commandName];
-            if (!(perms.has(spec.flag) || perms.has(PermissionFlagsBits.Administrator))) {
+            const allowed = perms.has(spec.flag) || perms.has(PermissionFlagsBits.Administrator)
+                || (PROXY_MOD_COMMANDS.includes(commandName) && await canUseProxyMod(interaction.guild, interaction.member));
+            if (!allowed) {
                 return interaction.reply({ content: `missing permission: **${spec.label}**`, ephemeral: true });
             }
             await interaction.deferReply({ ephemeral: true });
@@ -4126,10 +4899,14 @@ async function handleInteraction(interaction) {
         }
 
         if (commandName === 'ban') {
-            if (!(perms.has(PermissionFlagsBits.BanMembers) || perms.has(PermissionFlagsBits.Administrator))) {
+            const allowed = perms.has(PermissionFlagsBits.BanMembers) || perms.has(PermissionFlagsBits.Administrator)
+                || await canUseProxyMod(interaction.guild, interaction.member);
+            if (!allowed) {
                 return interaction.reply({ content: 'missing permission: **Ban Members**', ephemeral: true });
             }
             await interaction.deferReply({ ephemeral: true });
+            const blockedBan = await gateAntiNuke(interaction, 'ban');
+            if (blockedBan) return interaction.editReply(blockedBan);
 
             const target = options.getUser('user');
             const urgent = options.getBoolean('urgent') ?? false;
@@ -4159,7 +4936,7 @@ async function handleInteraction(interaction) {
             }
 
             const silent = options.getBoolean('silent') ?? false;
-            const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild: interaction.guild, user: target, action: 'ban', reason, rule: resolved.ruleId ? resolved.snapshot : null, duration: banDuration ?? { permanent: true, label: 'Permanent' }, moderator: interaction.user, silent });
+            const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild: interaction.guild, user: target, action: 'ban', reason, rule: resolved.ruleId ? resolved.snapshot : null, duration: banDuration ?? { permanent: true, label: 'Permanent' }, moderator: interaction.user, silent, urgent });
             const key = `${interaction.guildId}:${target.id}`;
             botBans.add(key);
             let purge = null;
@@ -4194,17 +4971,18 @@ async function handleInteraction(interaction) {
             const timed = banDuration && !banDuration.permanent;
 
             const logsOn = await snapshotsOn(interaction.guildId);
-            const logReady = logsOn && Boolean(await getLogChannel(interaction.guild, 'citation'));
-            const askNoLog = !urgent && infraction && database && logsOn && !logReady;
+            const logReady = logsOn && Boolean(await getLogChannel(interaction.guild, 'messages'));
+            const askNoLog = !urgent && infraction && database && !logReady;
+            const lookbackDays = askNoLog ? (await getAutoPurge(interaction.guildId)).banCleanupDays : null;
             await interaction.editReply({ components: askNoLog ? [noLogButtons(target.id, infraction.case_number)] : [], content:
                 `banned **${target.username}**${timed ? ` for ${banDuration.label}` : ''}${infraction ? ` (infraction #${infraction.case_number})` : ''}.${dmNote(dm)}` +
                 (timed && timedColumnsMissing() ? ' the database is missing the duration columns, so this ban will not lift itself.' : '') +
                 (urgent
                     ? ' clearing their messages now, nothing is saved. if this was illegal content, report it with Discord\'s Report Message and to your national hotline.'
-                    : (!database ? ' (no database configured, so no transcript or snapshot.)' : !logsOn ? ` ${NO_LOGS_NOTE}` : logReady ? ' building the transcript now.' : ` ${NO_LOG_CHOICE}`))
+                    : (!database ? ' (no database configured, so no transcript or snapshot.)' : logReady ? ' building the transcript now.' : ` ${!logsOn ? NO_LOGS_CHOICE(lookbackDays) : NO_LOG_CHOICE(lookbackDays)}`))
             });
 
-            logInBackground(interaction.guild, {
+            const banLog = logInBackground(interaction.guild, {
                 title: infraction ? `${urgent ? 'urgent ban' : 'member banned'}: infraction #${infraction.case_number}` : (urgent ? 'urgent ban' : 'member banned'),
                 kind: 'moderation',
                 color: COLORS.danger,
@@ -4215,7 +4993,11 @@ async function handleInteraction(interaction) {
                     { name: 'reason', value: reason },
                     { name: 'mod note', value: options.getString('modnote') ?? '' },
                     { name: 'duration', value: banDuration ? banDuration.label : 'Permanent', inline: true },
-                    { name: 'mode', value: urgent ? 'urgent: history deleted immediately, nothing saved' : 'messages kept until staff decide' }
+                    { name: 'messages', value: urgent ? 'immediate deletion' : 'retained' },
+                    ...(urgent ? [
+                        { name: 'transcript', value: 'skipped' },
+                        { name: 'attachments', value: 'skipped' }
+                    ] : [])
                 ]
             });
 
@@ -4230,6 +5012,7 @@ async function handleInteraction(interaction) {
             if (!urgent && infraction && database && logReady) {
                 runBanSnapshot({
                     guild: interaction.guild,
+                    banLog,
                     target,
                     infraction,
                     moderatorId: interaction.user.id,
@@ -4248,7 +5031,10 @@ async function handleInteraction(interaction) {
             const users = ['user1', 'user2', 'user3']
                 .map(n => options.getUser(n))
                 .filter((u, i, arr) => u && arr.findIndex(x => x?.id === u.id) === i);
-            return runCountPurge(interaction, { count: options.getInteger('count'), users, keyword: options.getString('keyword'), exact: options.getBoolean('exact') ?? false });
+            return runFilteredPurge(interaction, {
+                count: options.getInteger('count'), users, has: options.getString('keyword'), exact: options.getBoolean('exact') ?? false,
+                channels: options.getString('channels'), category: options.getChannel('category')?.id, since: options.getString('since')
+            });
         }
 
         if (commandName === 'obliterate') {
@@ -4339,28 +5125,19 @@ async function handleInteraction(interaction) {
                     ...durationColumns(parsedDuration)
                 });
                 if (!row) return interaction.editReply('failed to record the infraction.');
-                const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild: interaction.guild, user: target, action: 'warn', reason, rule: ruleId ? snapshot : null, duration: parsedDuration, infraction: row, excerpt: parent?.content, moderator: interaction.user, silent: options.getBoolean('silent') ?? false });
+                const dm = await dmUser({ modNote: options.getString('modnote') ?? null, guild: interaction.guild, user: target, action: 'warn', reason, rule: ruleId ? snapshot : null, duration: parsedDuration, infraction: row, excerpt: parent?.content, excerptAttachments: parent?.attachments ?? null, moderator: interaction.user, silent: options.getBoolean('silent') ?? false });
 
-                const fields = [
-                    { name: 'moderator', value: who(interaction.user), inline: true },
-                    { name: 'user', value: who(target), inline: true },
-                    { name: 'rule', value: ruleId ? `\`${ruleId}\`` : 'custom', inline: true },
-                    { name: 'rule-text', value: ruleId ? quotedRuleText(snapshot, 1000) : '' },
-                    { name: 'reason', value: clip(reason) },
-                    { name: 'mod note', value: options.getString('modnote') ?? '' },
-                    { name: 'duration', value: parsedDuration ? parsedDuration.label : 'Permanent', inline: true }
-                ];
-                if (parent) {
-                    fields.push(
-                        { name: 'channel', value: `<#${parent.channelId}>`, inline: true },
-                        { name: 'sent at', value: parent.createdAt.toISOString(), inline: true },
-                        { name: 'message id', value: parent.id, inline: true },
-                        { name: 'cited message', value: clip(parent.content) || '*(no text)*' },
-                        { name: 'files (not saved)', value: Array.from(parent.attachments.values()).map(describeAttachment).join('\n') },
-                        { name: 'jump', value: parent.url }
-                    );
-                }
-                const payload = { title: `infraction #${row.case_number} added`, kind: 'citation', color: COLORS.danger, fields };
+                const payload = infractionAddedLog({
+                    caseNumber: row.case_number,
+                    moderator: interaction.user,
+                    target,
+                    ruleId,
+                    ruleText: snapshot,
+                    reason,
+                    modNote: options.getString('modnote'),
+                    durationLabel: parsedDuration ? parsedDuration.label : 'Permanent',
+                    parent
+                });
 
                 if (parent && (await getAutoPurge(guildId)).parent) {
                     const logged = await sendLog(interaction.guild, payload);
@@ -4377,7 +5154,10 @@ async function handleInteraction(interaction) {
             }
 
             if (sub === 'edit') {
-                return editInfractionReason(interaction, options.getInteger('id'), options.getString('reason'));
+                return editInfraction(interaction, options.getInteger('id'), {
+                    reason: options.getString('reason'), rule: options.getString('rule'),
+                    duration: options.getString('duration'), silent: options.getBoolean('silent')
+                });
             }
 
             if (sub === 'void' || sub === 'restore') {
@@ -4390,7 +5170,7 @@ async function handleInteraction(interaction) {
         }
     }
 
-    const isRuleModal = interaction.isModalSubmit() && interaction.customId === 'rule_add_modal';
+    const isRuleModal = interaction.isModalSubmit() && (interaction.customId === 'rule_add_modal' || interaction.customId.startsWith('rule_edit_modal:'));
     const isBanPrompt = interaction.isButton() && (interaction.customId.startsWith('ban_') || interaction.customId.startsWith('nolog_'));
     const isRulePage = interaction.isButton() && interaction.customId.startsWith('rulepage:');
     const canBan = perms && (perms.has(PermissionFlagsBits.BanMembers) || perms.has(PermissionFlagsBits.Administrator));
@@ -4429,57 +5209,20 @@ async function handleInteraction(interaction) {
                 });
             }
 
-            await interaction.deferReply({ ephemeral: true });
-
-            if (!interaction.channel.permissionsFor(interaction.guild.members.me).has(PermissionFlagsBits.ManageMessages)) {
-                markedpurgestarts.delete(user.id);
-                return interaction.editReply('missing **Manage Messages** in this channel');
-            }
-
-            try {
-                const { messages: fetched, startFound, endFound } = await fetchRangeMessages(interaction.channel, start.messageId, targetMessage.id);
-
-                if (!startFound || !endFound) {
-                    markedpurgestarts.delete(user.id);
-                    return interaction.editReply("range not found within 1000 messages. purge cancelled.");
-                }
-
-                const msgArray = fetched.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
-                const startIndex = msgArray.findIndex(m => m.id === start.messageId);
-                const endIndex = msgArray.findIndex(m => m.id === targetMessage.id);
-
-                const minIndex = Math.min(startIndex, endIndex);
-                const maxIndex = Math.max(startIndex, endIndex);
-
-                const toDelete = msgArray.slice(minIndex, maxIndex + 1);
-                return await executePurge(interaction, toDelete, {
-                    label: 'purge range',
-                    detailFields: [
-                        { name: 'range start', value: start.messageId, inline: true },
-                        { name: 'range end', value: targetMessage.id, inline: true }
-                    ]
-                });
-            } catch (error) {
-                console.error(error);
-                return interaction.editReply(`failed to purge messages.`);
-            }
+            return await runRangePurge(interaction, { startId: start.messageId, endId: targetMessage.id, clearMark: true });
         }
 
         if (commandName === 'cite' || commandName === 'lookup') {
-            let serverRules = rules;
-            if (process.env.MONGODB_URI) {
-                const guildConfig = await Guild.findOne({ guildId: interaction.guildId });
-                if (guildConfig && guildConfig.rules.length > 0) {
-                    serverRules = guildConfig.rules;
-                }
-            }
+            const serverRules = await getServerRules(interaction.guildId);
 
-            const options = serverRules.map(rule => ({
-                label: rule.label,
-                description: rule.desc || rule.description,
-                value: rule.id
-            }));
+            const options = serverRules.slice(0, 24).map(rule => {
+                const desc = String(rule.desc || rule.description || '').trim();
+                return {
+                    label: clip(String(rule.label || rule.id), 100),
+                    ...(desc ? { description: clip(desc, 100) } : {}),
+                    value: rule.id
+                };
+            });
 
             options.push({
                 label: 'custom',
@@ -4505,6 +5248,51 @@ async function handleInteraction(interaction) {
 
     if (interaction.isButton() && interaction.customId.startsWith('logid:')) {
         return interaction.reply({ content: '```\n' + interaction.customId.slice('logid:'.length) + '\n```', ephemeral: true });
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('ar:')) {
+        return handleAntiRaidButton(interaction);
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('an:')) {
+        return handleAntiNukeButton(interaction);
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('invget:')) {
+        const code = interaction.customId.slice('invget:'.length);
+        return interaction.reply({ content: '```\nhttps://discord.gg/' + code + '\n```', ephemeral: true });
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('invrev:')) {
+        const code = interaction.customId.slice('invrev:'.length);
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'requires **Manage Server**.', ephemeral: true });
+        }
+        await interaction.deferReply({ ephemeral: true });
+        const invites = await interaction.guild.invites.fetch().catch(() => null);
+        const target = invites?.get(code);
+        if (!target) return interaction.editReply(`invite \`${code}\` no longer exists.`);
+        try {
+            await target.delete(`revoked by ${interaction.user.tag ?? interaction.user.username} (${interaction.user.id})`);
+        } catch {
+            return interaction.editReply(`failed to revoke invite \`${code}\`. check bot permissions.`);
+        }
+        if (interaction.message) {
+            const disableRevoke = (c) => {
+                const j = c.toJSON();
+                const walk = (node) => {
+                    if (node.custom_id === `invrev:${code}`) {
+                        node.disabled = true;
+                        node.label = 'Revoked';
+                    }
+                    if (Array.isArray(node.components)) node.components.forEach(walk);
+                };
+                walk(j);
+                return j;
+            };
+            await interaction.message.edit({ components: interaction.message.components.map(disableRevoke) }).catch(() => null);
+        }
+        return interaction.editReply(`revoked invite \`${code}\`.`);
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('rulepage:')) {
@@ -4538,37 +5326,49 @@ async function handleInteraction(interaction) {
     }
 
     if (interaction.isButton() && /^ban_(keep|remove):/.test(interaction.customId)) {
-        const [action, caseNumber] = interaction.customId.split(':');
-        interaction.deferUpdate().catch(err => console.error('archive prompt acknowledgement error:', err.message));
-        let note = `archive kept (infraction #${caseNumber}), decided by ${interaction.user}.`;
+        const [action, caseNumber, logChannelId, logMessageId] = interaction.customId.split(':');
+        await interaction.deferUpdate();
         if (action === 'ban_remove') {
-            const { data: row } = await database.from('infractions').select('evidence_urls').eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber)).maybeSingle();
+            const { data: row, error } = await database.from('infractions').select('evidence_urls').eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber)).maybeSingle();
+            if (error || !row) return interaction.followUp({ content: 'archive removal failed.', ephemeral: true });
             const evidence = row?.evidence_urls || [];
+            const remaining = [];
             let removed = 0;
             for (const ref of evidence.filter(r => r.startsWith('msg:'))) {
                 const [, channelId, messageId] = ref.split(':');
                 const channel = interaction.guild.channels.cache.get(channelId) ?? await interaction.guild.channels.fetch(channelId).catch(() => null);
-                if (await channel?.messages.delete(messageId).then(() => true).catch(() => false)) removed++;
+                if (await channel?.messages.delete(messageId).then(() => true).catch(err => err.code === 10008)) removed++;
+                else remaining.push(ref);
             }
-            await database.from('infractions').update({ evidence_urls: evidence.filter(r => !r.startsWith('msg:')) }).eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber));
-            note = `archived files removed (${removed} post${removed === 1 ? '' : 's'}, infraction #${caseNumber}), decided by ${interaction.user}.`;
+            await database.from('infractions').update({ evidence_urls: [...evidence.filter(r => !r.startsWith('msg:')), ...remaining] }).eq('guild_id', interaction.guildId).eq('case_number', Number(caseNumber));
+            if (remaining.length || !removed) return interaction.followUp({ content: 'archive removal failed.', ephemeral: true });
         }
+        const decision = action === 'ban_keep' ? 'archived' : 'erased';
+        const note = `Attachments ${decision} by <@${interaction.user.id}> (@${plainText(interaction.user.username)})`;
+        await updateBanLog(interaction.guild, logChannelId, logMessageId, decision);
         const container = isV2Message(interaction.message);
-        const edit = container ? { flags: V2_FLAG, components: [noticeContainer(note)] } : { content: note, embeds: [], components: [], allowedMentions: { parse: [] } };
+        const card = new ContainerBuilder()
+            .addTextDisplayComponents(textBlock(note))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`-# Infraction #${caseNumber} | <t:${Math.floor(Date.now() / 1000)}:f>`));
+        const ping = archivePromptPing(interaction.message);
+        const edit = container
+            ? { flags: V2_FLAG, components: [...ping.components, card], allowedMentions: ping.allowedMentions }
+            : { content: ping.content + note, embeds: [], components: [], allowedMentions: ping.allowedMentions };
         return interaction.message?.edit(edit).catch(err => console.error('archive prompt edit error:', err.message));
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('ban_')) {
-        const [action, id] = interaction.customId.split(':');
+        const [action, id, logChannelId, logMessageId] = interaction.customId.split(':');
         await interaction.deferUpdate();
         const pending = database ? await claimPendingBan(id) : null;
         const containerPrompt = isV2Message(interaction.message);
         if (!pending || pending.guild_id !== interaction.guildId) {
             const note = 'prompt expired or already used.';
-            return interaction.editReply(containerPrompt ? { flags: V2_FLAG, components: [noticeContainer(note)] } : { content: note, components: [] });
+            return interaction.followUp({ content: note, ephemeral: true });
         }
 
-        const summary = await finalizeBan(interaction.guild, pending, { save: action === 'ban_save', by: interaction.user });
+        const summary = await finalizeBan(interaction.guild, pending, { save: action === 'ban_save', by: interaction.user, logChannelId, logMessageId });
         if (containerPrompt) return;
         return interaction.editReply({ content: `${summary} decided by ${interaction.user}.`, components: [], allowedMentions: { parse: [] } });
     }
@@ -4585,20 +5385,34 @@ async function handleInteraction(interaction) {
         if (action === 'edit' || action === 'void') {
             const row = await getInfraction(interaction.guildId, Number.parseInt(ref, 10));
             if (!row) return interaction.reply({ content: `infraction #${ref} not found.`, ephemeral: true });
+            const allowDuration = action === 'edit' && canEditDuration(row);
             const input = new TextInputBuilder()
                 .setCustomId('text')
                 .setLabel(action === 'edit' ? 'New reason' : 'Why is it being voided?')
                 .setStyle(TextInputStyle.Paragraph)
                 .setMaxLength(action === 'edit' ? 1000 : 500)
-                .setRequired(true);
+                .setRequired(action !== 'edit');
             if (action === 'edit') {
-                const current = row.rule_id && row.rule_id !== 'custom' ? row.reason : row.rule_text_snapshot;
-                if (current && current !== 'not specified') input.setValue(String(current).slice(0, 1000));
+                const current = row[reasonKey(row)];
+                input.setPlaceholder(current ? `current: ${current}`.slice(0, 100) : 'leave blank to keep the current reason');
             }
-            return interaction.showModal(new ModalBuilder()
+            const modal = new ModalBuilder()
                 .setCustomId(`infmodal:${action}:${ref}`)
                 .setTitle(`${action === 'edit' ? 'Edit' : 'Void'} infraction #${ref}`)
-                .addComponents(new ActionRowBuilder().addComponents(input)));
+                .addComponents(new ActionRowBuilder().addComponents(input));
+            if (action === 'edit') {
+                const rule = new TextInputBuilder().setCustomId('rule').setStyle(TextInputStyle.Short)
+                    .setLabel('Rule ID or none to remove').setRequired(false).setMaxLength(100)
+                    .setPlaceholder(`current: ${row.rule_id || 'none'}; leave blank to keep`.slice(0, 100));
+                modal.addComponents(new ActionRowBuilder().addComponents(rule));
+            }
+            if (allowDuration) {
+                const duration = new TextInputBuilder().setCustomId('duration').setStyle(TextInputStyle.Short)
+                    .setLabel('Total duration from original start').setRequired(false).setMaxLength(64)
+                    .setPlaceholder(`current: ${row.duration || 'permanent'}; e.g. 3d, 12h, perm`.slice(0, 100));
+                modal.addComponents(new ActionRowBuilder().addComponents(duration));
+            }
+            return interaction.showModal(modal);
         }
 
         const clickedAt = Date.now();
@@ -4675,15 +5489,8 @@ async function handleInteraction(interaction) {
             return interaction.showModal(modal);
         }
 
-        let serverRules = rules;
-        if (process.env.MONGODB_URI) {
-            const guildConfig = await Guild.findOne({ guildId: interaction.guildId });
-            if (guildConfig && guildConfig.rules.length > 0) {
-                serverRules = guildConfig.rules;
-            }
-        }
-
-        const selectedRule = serverRules.find(r => r.id === selectedValue);
+        const serverRules = await getServerRules(interaction.guildId);
+        const selectedRule = matchRule(serverRules, selectedValue).rule;
         if (!selectedRule) return interaction.reply({ content: 'rule not found.', ephemeral: true });
 
         await handleModerationAction(interaction, action, targetUserId, targetMessageId, selectedRule.text, selectedRule.id);
@@ -4692,31 +5499,43 @@ async function handleInteraction(interaction) {
     if (interaction.isModalSubmit()) {
         const { customId, fields } = interaction;
 
-        if (customId === 'rule_add_modal') {
+        if (isRuleModal) {
             if (!isManager) {
                 return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
             }
+            if (!process.env.MONGODB_URI) return interaction.reply({ content: 'rules need a database.', flags: MessageFlags.Ephemeral });
             await interaction.deferReply({ ephemeral: true });
-            const id = fields.getTextInputValue('rule_id').trim();
+            const editing = customId.startsWith('rule_edit_modal:');
+            const revision = customId.slice('rule_edit_modal:'.length);
+            const previous = editing ? (await getServerRules(interaction.guildId)).find(rule => ruleRevision(rule) === revision) : null;
+            const stale = 'rule changed or was removed. reopen `/rule edit` to try again.';
+            if (editing && !previous) return interaction.editReply(stale);
+            const id = previous?.id ?? fields.getTextInputValue('rule_id').trim();
             const label = fields.getTextInputValue('rule_label').trim();
             const desc = fields.getTextInputValue('rule_desc').trim();
             const text = fields.getTextInputValue('rule_text').trim();
 
-            let guildConfig = await Guild.findOne({ guildId: interaction.guildId });
-            if (!guildConfig) {
-                guildConfig = new Guild({ guildId: interaction.guildId, rules: [] });
+            let rule;
+            try {
+                const group = editing ? fields.getTextInputValue('rule_group') : undefined;
+                rule = validateRule({ id, label, desc, text, group }, previous);
+            } catch (error) {
+                return interaction.editReply(error.message);
             }
 
-            const existingIndex = guildConfig.rules.findIndex(r => r.id === id);
-            if (existingIndex >= 0) {
-                guildConfig.rules[existingIndex] = { id, label, desc, text };
-            } else {
-                guildConfig.rules.push({ id, label, desc, text });
+            if (editing) {
+                if (ruleRevision(rule) === revision) return interaction.editReply('rule unchanged.');
+                await initializeServerRules(interaction.guildId);
+                const result = await Guild.updateOne({
+                    guildId: interaction.guildId,
+                    rules: { $elemMatch: { id, label: previous.label, desc: previous.desc, text: previous.text, group: previous.group ?? null } }
+                }, { $set: { 'rules.$': rule, rulesConfigured: true } }, { runValidators: true });
+                if (!result.matchedCount) return interaction.editReply(stale);
+            } else if (!(await appendServerRules(interaction.guildId, [rule]))) {
+                return interaction.editReply('that rule ID already exists.');
             }
-
-            await guildConfig.save();
             logInBackground(interaction.guild, {
-                title: existingIndex >= 0 ? 'rule updated' : 'rule added',
+                title: editing ? 'rule edited' : 'rule added',
                 kind: 'server',
                 fields: [
                     { name: 'moderator', value: who(interaction.user), inline: true },
@@ -4726,7 +5545,8 @@ async function handleInteraction(interaction) {
                     { name: 'text', value: quotedRuleText(text, 1000) }
                 ]
             });
-            return interaction.editReply(`added / updated rule \`${id}\` (${label}).`);
+            const suffix = await syncRuleChannels(interaction.guild);
+            return interaction.editReply({ content: `${editing ? 'updated' : 'added'} rule \`${id}\` (${label}).${suffix}`, allowedMentions: { parse: [] } });
         }
 
         if (customId.startsWith('infmodal:')) {
@@ -4734,9 +5554,12 @@ async function handleInteraction(interaction) {
             if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
             await interaction.deferReply({ ephemeral: true });
             const text = fields.getTextInputValue('text').trim();
-            if (!text) return interaction.editReply('that can\'t be empty.');
             const id = Number.parseInt(ref, 10);
-            return action === 'edit' ? editInfractionReason(interaction, id, text) : setInfractionVoid(interaction, id, true, text);
+            if (action === 'edit') return editInfraction(interaction, id, {
+                reason: text, rule: fields.fields.get('rule')?.value, duration: fields.fields.get('duration')?.value?.trim()
+            });
+            if (!text) return interaction.editReply('that can\'t be empty.');
+            return setInfractionVoid(interaction, id, true, text);
         }
 
         if (customId.startsWith('reply_modal:')) return handleStaffReply(interaction);
@@ -4775,7 +5598,7 @@ client.on(Events.InteractionCreate, (interaction) => {
     });
 });
 
-async function handleModerationAction(interaction, action, targetUserId, targetMessageId, reason, ruleId = null, { silent = false, modNote = null } = {}) {
+async function handleModerationAction(interaction, action, targetUserId, targetMessageId, reason, ruleId = null, { silent = false, modNote = null, citationReason = null } = {}) {
     await interaction.deferReply({ ephemeral: true });
 
     const channel = interaction.channel;
@@ -4799,13 +5622,14 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
                 moderator_id: interaction.user.id,
                 rule_id: ruleId,
                 rule_text_snapshot: reason,
+                reason: citationReason,
                 action_type: 'lookup',
                 message_link: targetMessage.url,
                 message_content: targetMessage.content || null,
                 evidence_urls: []
             });
             const caseTag = infraction ? ` (infraction #${infraction.case_number})` : '';
-            const dm = await dmUser({ guild: interaction.guild, user: targetMessage.author, action: 'cite', reason: ruleId && ruleId !== 'custom' ? null : reason, rule: ruleId && ruleId !== 'custom' ? reason : null, excerpt: targetMessage.content, infraction, moderator: interaction.user, modNote, silent });
+            const dm = await dmUser({ guild: interaction.guild, user: targetMessage.author, action: 'cite', reason: ruleId && ruleId !== 'custom' ? citationReason : reason, rule: ruleId && ruleId !== 'custom' ? reason : null, excerpt: targetMessage.content, excerptAttachments: targetMessage.attachments ?? null, infraction, moderator: interaction.user, modNote, silent });
 
             const notice = `staff notice for <@${targetMessage.author.id}>${caseTag}:\n${dashBullets(reason)}`;
             const noticePromise = notice.length <= 2000
@@ -4828,6 +5652,7 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
                     { name: 'sent at', value: targetMessage.createdAt.toISOString(), inline: true },
                     { name: 'message id', value: targetMessage.id, inline: true },
                     { name: 'staff notice', value: ruleId === 'custom' ? clip(reason) : quotedRuleText(reason, 1000) },
+                    { name: 'reason', value: citationReason },
                     { name: 'cited message', value: clip(targetMessage.content) || '*(no text)*' },
                     { name: 'files (not saved)', value: fileInfo.join('\n') },
                     { name: 'embeds / stickers', value: (targetMessage.embeds.length || targetMessage.stickers.size) ? `${targetMessage.embeds.length} embed(s), ${targetMessage.stickers.size} sticker(s)` : '' },
@@ -4838,6 +5663,22 @@ async function handleModerationAction(interaction, action, targetUserId, targetM
             const [, logged] = await Promise.all([noticePromise, logPromise]);
             if (!logged) {
                 return interaction.editReply('logging failed; citation and parent message left untouched.');
+            }
+            if (infraction) {
+                const citeChan = await getLogChannel(interaction.guild, 'citation').catch(() => null);
+                const modChan = await getLogChannel(interaction.guild, 'moderation').catch(() => null);
+                if (modChan && modChan.id !== citeChan?.id) {
+                    logInBackground(interaction.guild, infractionAddedLog({
+                        caseNumber: infraction.case_number,
+                        moderator: interaction.user,
+                        target: targetMessage.author,
+                        ruleId,
+                        ruleText: reason,
+                        reason: citationReason || (ruleId === 'custom' ? reason : ''),
+                        modNote,
+                        jumpUrl: logged?.url || null
+                    }));
+                }
             }
 
             if (!(await getAutoPurge(interaction.guildId)).parent) {
@@ -4900,8 +5741,11 @@ async function collectUserMessagesInChannel(channel, userIds, count, beforeId) {
     return [...found.values()].sort((x, y) => y.createdTimestamp - x.createdTimestamp).slice(0, count);
 }
 
-async function runCountPurge(interaction, { count, users = [], beforeId, extraMessages = [], keyword = null, exact = false }) {
+async function runCountPurge(interaction, { count, users = [], beforeId, extraMessages = [], keyword = null, exact = false, commandMessage = null }) {
     await interaction.deferReply({ ephemeral: true });
+    if (await isSealedLogChannel(interaction.guildId, interaction.channelId, interaction.memberPermissions)) {
+        return interaction.editReply('log channels are sealed. admin required.');
+    }
     if (!interaction.channel.permissionsFor(interaction.guild.members.me).has(PermissionFlagsBits.ManageMessages)) {
         return interaction.editReply('missing **Manage Messages** in this channel');
     }
@@ -4917,6 +5761,7 @@ async function runCountPurge(interaction, { count, users = [], beforeId, extraMe
         const toDelete = [...collected, ...extraMessages].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
         return await executePurge(interaction, toDelete, {
             label: keyword === null ? 'purge count' : 'purge keyword',
+            commandMessage,
             detailFields: [
                 { name: 'mode', value: `last ${count}${keyword === null ? '' : ' channel messages scanned'}${users.length ? ` from ${users.map(u => u.username).join(', ')}` : ''}`, inline: true },
                 ...(keyword === null ? [] : [{ name: 'keyword', value: plainText(keyword) }, { name: 'match', value: exact ? 'whole word or phrase' : 'substring', inline: true }])
@@ -4928,23 +5773,226 @@ async function runCountPurge(interaction, { count, users = [], beforeId, extraMe
     }
 }
 
-const userPurgeRuns = new Set();
+async function runFilteredPurge(interaction, args) {
+    const { count, users, has, exact, replyFilter, channels, since } = args;
+    const beforeId = interaction.sourceMessage?.id || interaction.id;
+    if (count && !channels && !args.category && !since && !replyFilter) {
+        const commandMessage = interaction.sourceMessage && !has ? interaction.sourceMessage : null;
+        return runCountPurge(interaction, { count, users, keyword: has ?? null, exact, beforeId, commandMessage });
+    }
+    await interaction.deferReply({ ephemeral: true });
+    const fail = content => interaction.editReply({ content, components: [] });
+    if (channels && args.category) return fail('use either `--channels` or `--category`.');
+    if (!count && !has?.trim() && !since && !replyFilter && !(users?.length && (channels || args.category))) return fail('specify a count, `--has` or `--since`.');
+    if (has != null && !has.trim()) return fail('invalid keyword (1–200 chars)');
+    if (exact && !has) return fail('exact matching requires --has or --keyword.');
+    const lookback = since?.trim() ?? (count ? null : '24h');
+    const duration = parseDuration(lookback);
+    if (lookback !== null && (!duration || duration.permanent || duration.ms > CACHE_DAYS * 86400e3)) {
+        return fail(`invalid lookback. use a duration up to ${CACHE_DAYS}d.`);
+    }
+    const selected = scopedPurge.channelIds(channels);
+    if (!selected) return fail('use `all`, channel mentions or channel IDs.');
+    const { guild, user } = interaction;
+    try {
+        const member = await guild.members.fetch({ user: user.id, force: true });
+        const guildCfgNuke = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config;
+        const isAdminNuke = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) || guild.ownerId === user.id;
+        const allowed = c => scopedPurge.canPurge(c, member) && scopedPurge.canPurge(c, guild.members.me)
+            && (isAdminNuke || !isProtectedChannel(c.id, guildCfgNuke, Object.values(LOG_KINDS)));
+        const { category, error: categoryError } = args.category ? scopedPurge.resolveCategory(args.category, interaction.channel, member) : {};
+        if (categoryError) return fail(categoryError);
+        let targets;
+        if (selected === 'all' || category) {
+            targets = (await purgeableChannels(guild, category?.id)).channels.filter(allowed);
+        } else {
+            targets = selected.length ? await Promise.all(selected.map(id => guild.channels.fetch(id).catch(() => null))) : [interaction.channel];
+            if (!targets.every(allowed)) return fail('invalid channel or missing permissions.');
+        }
+        if (!targets.length) return fail('no accessible channels.');
+        const sinceMs = duration ? snowflakeTime(beforeId) - duration.ms : 0;
+        const test = replyFilter?.test ?? purgeKeywordMatcher(has?.trim() ?? null, exact);
+        const label = replyFilter?.label || has?.trim();
+        if (targets.length > 1) {
+            const cutoff = new Date(Math.max(sinceMs, Date.now() - CACHE_DAYS * 86400e3)).toISOString();
+            const author = users.length ? ` AND author_id IN (${users.map(() => '?').join(',')})` : '';
+            const rows = database.db.prepare(`SELECT channel_id, max(created_at) AS latest FROM message_cache
+                WHERE guild_id = ? AND created_at >= ?${author} GROUP BY channel_id ORDER BY latest DESC`)
+                .all(guild.id, cutoff, ...users.map(u => u.id));
+            const priority = new Map(rows.map((row, i) => [row.channel_id, i]));
+            targets.sort((a, b) => (priority.get(a.id) ?? Infinity) - (priority.get(b.id) ?? Infinity));
+        }
+        const { messages, error } = await scopedPurge.collectScoped(targets, {
+            beforeId, sinceMs, users, test, count, deadline: Date.now() + 10 * 60_000
+        });
+        if (error) return fail(error);
+        if (!messages.length) return fail('no matching messages found.');
+        return await executePurge(interaction, messages, {
+            label: 'filtered purge', scoped: { users, label, since: lookback, count, exact, category },
+            detailFields: [
+                { name: 'category', value: category ? `${plainText(category.name)} (${category.id})` : '' },
+                { name: 'users', value: users.map(u => `<@${u.id}>`).join(', ') },
+                { name: 'filter', value: label ? plainText(clip(label, 200)) : '' },
+                { name: 'lookback', value: lookback || '' }
+            ]
+        });
+    } catch (err) {
+        console.error('filtered purge failed:', err.message);
+        return fail('failed to purge messages.');
+    }
+}
+
+const userPurgeRuns = new Map();
+const USER_PURGE_CHECKPOINTS_DIR = nodePath.join(DATA_DIR, 'purge-checkpoints');
 const USER_PURGE_TRANSCRIPT_BYTES = 3 * 1024 * 1024;
 const USER_PURGE_WORKERS = 4;
 const USER_PURGE_BACKLOG = 5000;
 const INTERACTION_LIFETIME_MS = 14 * 60 * 1000;
 
-async function purgeableChannels(guild) {
+function writeUserPurgeCheckpoint(job) {
+    try {
+        const s = job.state;
+        if (s.lines.length <= job.checkpointed && s.deleted === job.lastSavedDeleted && s.scanned === job.lastSavedScanned && s.errors === job.lastSavedErrors) return;
+        fs.mkdirSync(USER_PURGE_CHECKPOINTS_DIR, { recursive: true });
+        if (s.lines.length > job.checkpointed) {
+            fs.appendFileSync(job.txtFile, s.lines.slice(job.checkpointed).join('\n') + '\n');
+            job.checkpointed = s.lines.length;
+        }
+        const meta = {
+            guildId: job.guild.id,
+            targetId: job.target.id,
+            targetUsername: job.target.username,
+            moderatorId: job.moderator.id,
+            moderatorUsername: job.moderator.username,
+            started: job.started,
+            deleted: s.deleted,
+            scanned: s.scanned,
+            errors: s.errors,
+            truncated: s.truncated,
+            searchedOk: job.searchedOk,
+            channelsDone: job.channelsDone,
+            channelsTotal: job.channelsTotal,
+            skipped: job.skipped,
+            hasTranscript: job.checkpointed > 0,
+            savedAt: Date.now()
+        };
+        const tmp = `${job.metaFile}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(meta));
+        fs.renameSync(tmp, job.metaFile);
+        job.lastSavedDeleted = s.deleted;
+        job.lastSavedScanned = s.scanned;
+        job.lastSavedErrors = s.errors;
+    } catch (err) {
+        console.error('user purge checkpoint error:', err.message);
+    }
+}
+
+function clearUserPurgeCheckpoint(metaFile, txtFile) {
+    for (const file of [metaFile, txtFile]) {
+        try { fs.unlinkSync(file); } catch (err) { if (err.code !== 'ENOENT') console.error('user purge checkpoint cleanup error:', err.message); }
+    }
+}
+
+function userPurgeTranscriptHeader(meta) {
+    return `user purge for ${meta.targetUsername} (${meta.targetId}) by ${meta.moderatorUsername} (${meta.moderatorId}) // ${meta.deleted} deleted // newest first within each channel${meta.truncated ? ' // truncated (size limit)' : ''}\n---`;
+}
+
+async function logUserPurgeEnd(job, reason) {
+    if (job.logged) return true;
+    job.logged = true;
+    const s = job.state;
+    const meta = {
+        targetId: job.target.id,
+        targetUsername: job.target.username,
+        moderatorId: job.moderator.id,
+        moderatorUsername: job.moderator.username,
+        deleted: s.deleted,
+        truncated: s.truncated
+    };
+    const fields = [
+        { name: 'moderator', value: who(job.moderator), inline: true },
+        { name: 'user', value: who(job.target), inline: true },
+        { name: 'deleted', value: String(s.deleted), inline: true },
+        { name: 'scanned', value: String(s.scanned), inline: true },
+        { name: 'found by', value: job.searchedOk ? 'discord search' : 'channel scan', inline: true },
+        { name: 'channels', value: job.searchedOk ? 'all' : `${job.channelsDone}/${job.channelsTotal}${job.skipped ? `; ${job.skipped} skipped` : ''}`, inline: true },
+        { name: 'failures', value: String(s.errors), inline: true },
+        { name: 'took', value: formatDuration(Date.now() - job.started), inline: true }
+    ];
+    if (reason === 'shutdown') fields.push({ name: 'reason', value: 'process restart', inline: true });
+    const body = s.lines.length ? s.lines.join('\n') : '';
+    const sent = await sendLog(job.guild, {
+        title: reason === 'completed' ? 'obliteration completed' : 'obliteration stopped',
+        kind: 'purge',
+        color: COLORS.danger,
+        fields,
+        ...(body ? { file: { name: `obliterate-${job.target.id}-${Date.now()}.txt`, content: `${userPurgeTranscriptHeader(meta)}\n${body}` } } : {})
+    }).catch(() => false);
+    if (sent) clearUserPurgeCheckpoint(job.metaFile, job.txtFile);
+    else job.logged = false;
+    return sent;
+}
+
+async function flushActiveUserPurges() {
+    const jobs = [...userPurgeRuns.values()];
+    if (!jobs.length) return;
+    await Promise.all(jobs.map(async (job) => {
+        if (!job.startedLogged) return;
+        job.state.cancelled = true;
+        writeUserPurgeCheckpoint(job);
+        await logUserPurgeEnd(job, 'shutdown');
+    }));
+}
+
+async function recoverUserPurgeCheckpoints() {
+    let entries;
+    try { entries = fs.readdirSync(USER_PURGE_CHECKPOINTS_DIR); } catch (err) {
+        if (err.code === 'ENOENT') return;
+        throw err;
+    }
+    for (const name of entries) {
+        if (!name.endsWith('.json')) continue;
+        const metaFile = nodePath.join(USER_PURGE_CHECKPOINTS_DIR, name);
+        const txtFile = metaFile.replace(/\.json$/, '.txt');
+        let meta;
+        try { meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch { clearUserPurgeCheckpoint(metaFile, txtFile); continue; }
+        const guild = client.guilds.cache.get(meta.guildId) ?? await client.guilds.fetch(meta.guildId).catch(() => null);
+        if (!guild) { clearUserPurgeCheckpoint(metaFile, txtFile); continue; }
+        let body = '';
+        try { body = fs.readFileSync(txtFile, 'utf8').trimEnd(); } catch (err) { if (err.code !== 'ENOENT') console.error('user purge transcript read error:', err.message); }
+        const sent = await sendLog(guild, {
+            title: 'obliteration stopped',
+            kind: 'purge',
+            color: COLORS.danger,
+            fields: [
+                { name: 'moderator', value: who({ id: meta.moderatorId, username: meta.moderatorUsername }), inline: true },
+                { name: 'user', value: who({ id: meta.targetId, username: meta.targetUsername }), inline: true },
+                { name: 'deleted', value: String(meta.deleted ?? 0), inline: true },
+                { name: 'scanned', value: String(meta.scanned ?? 0), inline: true },
+                { name: 'found by', value: meta.searchedOk ? 'discord search' : 'channel scan', inline: true },
+                { name: 'channels', value: meta.searchedOk ? 'all' : `${meta.channelsDone ?? 0}/${meta.channelsTotal ?? 0}${meta.skipped ? `; ${meta.skipped} skipped` : ''}`, inline: true },
+                { name: 'failures', value: String(meta.errors ?? 0), inline: true },
+                { name: 'took', value: formatDuration((meta.savedAt ?? Date.now()) - (meta.started ?? Date.now())), inline: true },
+                { name: 'reason', value: 'process restart', inline: true }
+            ],
+            ...(body ? { file: { name: `obliterate-${meta.targetId}-${Date.now()}.txt`, content: `${userPurgeTranscriptHeader(meta)}\n${body}` } } : {})
+        }).catch(() => false);
+        if (sent) clearUserPurgeCheckpoint(metaFile, txtFile);
+    }
+}
+
+async function purgeableChannels(guild, categoryId) {
     const me = guild.members.me;
     const need = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages];
     const channels = new Map();
     let skipped = 0;
     const add = (c) => {
+        if (categoryId && scopedPurge.parentCategory(c) !== categoryId) return;
         if (channels.has(c.id)) return;
         if (c.permissionsFor?.(me)?.has(need)) channels.set(c.id, c);
         else skipped++;
     };
-    const parents = [...guild.channels.cache.values()];
+    const parents = [...guild.channels.cache.values()].filter(c => !categoryId || c.parentId === categoryId);
     parents.filter(c => c.isTextBased() && !c.isThread()).forEach(add);
     const active = await guild.channels.fetchActiveThreads().catch(() => null);
     active?.threads?.forEach(add);
@@ -5024,14 +6072,35 @@ async function runUserPurge(interaction, target) {
         content: `obliterate all messages from **${target.username}**? irreversible; >14d deleted individually; transcript logged after completion. (Y/N)`,
         components: [confirmRow]
     });
-    const confirmation = await prompt.awaitMessageComponent({ filter: i => i.user.id === interaction.user.id, time: 60000 }).catch(() => null);
-    if (!confirmation) return interaction.editReply({ content: 'confirmation timed out; nothing deleted', components: [] });
-    if (confirmation.customId === 'userpurge_cancel') return confirmation.update({ content: 'cancelled', components: [] });
-    if (userPurgeRuns.has(guild.id)) return confirmation.update({ content: 'obliteration already running', components: [] });
+    const decision = await scopedPurge.confirm(interaction, prompt, 'userpurge_confirm', 60000);
+    const respond = payload => decision?.component ? decision.component.update(payload) : interaction.editReply(payload);
+    if (decision?.busy) return respond({ content: 'another confirmation is pending in this channel', components: [] });
+    if (!decision) return respond({ content: 'confirmation timed out; nothing deleted', components: [] });
+    if (!decision.yes) return respond({ content: 'cancelled', components: [] });
+    if (userPurgeRuns.has(guild.id)) return respond({ content: 'obliteration already running', components: [] });
 
-    userPurgeRuns.add(guild.id);
     const started = Date.now();
     const state = { deleted: 0, scanned: 0, errors: 0, cancelled: false, truncated: false, lines: [], bytes: 0 };
+    const job = {
+        guild,
+        target,
+        moderator: interaction.user,
+        started,
+        state,
+        searchedOk: false,
+        channelsDone: 0,
+        channelsTotal: 0,
+        skipped: 0,
+        logged: false,
+        startedLogged: false,
+        checkpointed: 0,
+        lastSavedDeleted: -1,
+        lastSavedScanned: -1,
+        lastSavedErrors: -1,
+        metaFile: nodePath.join(USER_PURGE_CHECKPOINTS_DIR, `${guild.id}.json`),
+        txtFile: nodePath.join(USER_PURGE_CHECKPOINTS_DIR, `${guild.id}.txt`)
+    };
+    userPurgeRuns.set(guild.id, job);
     let ticker;
     let collector;
     try {
@@ -5045,10 +6114,11 @@ async function runUserPurge(interaction, target) {
                 { name: 'scope', value: 'all accessible channels + threads; all time' }
             ]
         });
-        if (!startLogged) return confirmation.update({ content: 'logging failed; aborted', components: [] });
+        if (!startLogged) return respond({ content: 'logging failed; aborted', components: [] });
+        job.startedLogged = true;
 
         const stopRow = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('userpurge_stop').setLabel('stop').setStyle(ButtonStyle.Secondary));
-        await confirmation.update({ content: `scanning **${target.username}**…`, components: [stopRow] });
+        await respond({ content: `scanning **${target.username}**…`, components: [stopRow] });
         collector = prompt.createMessageComponentCollector({ filter: i => i.user.id === interaction.user.id && i.customId === 'userpurge_stop', time: INTERACTION_LIFETIME_MS });
         collector.on('collect', i => {
             state.cancelled = true;
@@ -5062,6 +6132,7 @@ async function runUserPurge(interaction, target) {
         let searchDone = false;
         let handedOff = false;
         ticker = setInterval(() => {
+            writeUserPurgeCheckpoint(job);
             if (state.cancelled || handedOff) return;
             if (Date.now() - started > INTERACTION_LIFETIME_MS) {
                 handedOff = true;
@@ -5088,51 +6159,47 @@ async function runUserPurge(interaction, target) {
                 while (pending > USER_PURGE_BACKLOG && !state.cancelled) await new Promise(resolve => setTimeout(resolve, 1000));
             }
         });
+        job.searchedOk = searched.ok;
         searchDone = true;
         await Promise.all(queues.values());
         searching = false;
         if (!searched.ok) {
             console.error('user purge search failed, scanning channels instead:', searched.error);
             ({ channels, skipped } = await purgeableChannels(guild));
+            job.channelsTotal = channels.length;
+            job.skipped = skipped;
             let next = 0;
             const worker = async () => {
                 while (next < channels.length && !state.cancelled) {
                     const channel = channels[next++];
                     await purgeUserInChannel(channel, target.id, state).catch(err => { state.errors++; console.error('user purge channel error:', err.message); });
                     done++;
+                    job.channelsDone = done;
                 }
             };
             await Promise.all(Array.from({ length: USER_PURGE_WORKERS }, worker));
         }
 
+        if (shuttingDown) {
+            writeUserPurgeCheckpoint(job);
+            return;
+        }
         forgetCachedMessagesBy(guild.id, target.id);
         if (database) await database.from('message_index').delete().eq('guild_id', guild.id).eq('user_id', target.id);
 
-        const header = `user purge for ${target.username} (${target.id}) by ${interaction.user.username} (${interaction.user.id}) // ${state.deleted} deleted // newest first within each channel${state.truncated ? ' // truncated (size limit)' : ''}\n---`;
-        await sendLog(guild, {
-            title: state.cancelled ? 'obliteration stopped' : 'obliteration completed',
-            kind: 'purge',
-            color: COLORS.danger,
-            fields: [
-                { name: 'moderator', value: who(interaction.user), inline: true },
-                { name: 'user', value: who(target), inline: true },
-                { name: 'deleted', value: String(state.deleted), inline: true },
-                { name: 'scanned', value: String(state.scanned), inline: true },
-                { name: 'found by', value: searched.ok ? 'discord search' : 'channel scan', inline: true },
-                { name: 'channels', value: searched.ok ? 'all' : `${done}/${channels.length}${skipped ? `; ${skipped} skipped` : ''}`, inline: true },
-                { name: 'failures', value: String(state.errors), inline: true },
-                { name: 'took', value: formatDuration(Date.now() - started), inline: true }
-            ],
-            ...(state.lines.length ? { file: { name: `obliterate-${target.id}-${Date.now()}.txt`, content: `${header}\n${state.lines.join('\n')}` } } : {})
-        });
+        await logUserPurgeEnd(job, state.cancelled ? 'stopped' : 'completed');
         await interaction.editReply({ content: `${state.cancelled ? 'stopped' : 'done'}: **${state.deleted.toLocaleString()}** deleted from **${target.username}**; ${searched.ok ? `search (${state.scanned.toLocaleString()} matches)` : `scan (${state.scanned.toLocaleString()} in ${done}/${channels.length}ch${skipped ? `; ${skipped} skipped` : ''})`}${state.errors ? `; ${state.errors} failed` : ''}`, components: [] }).catch(() => null);
     } catch (error) {
         console.error('user purge error:', error);
+        if (job.startedLogged) {
+            writeUserPurgeCheckpoint(job);
+            await logUserPurgeEnd(job, 'stopped');
+        }
         await interaction.editReply({ content: `stopped; ${state.deleted} deleted`, components: [] }).catch(() => null);
     } finally {
         clearInterval(ticker);
         collector?.stop();
-        userPurgeRuns.delete(guild.id);
+        if (userPurgeRuns.get(guild.id) === job) userPurgeRuns.delete(guild.id);
     }
 }
 
@@ -5169,8 +6236,8 @@ function fuzzyMatch(input, words) {
 
 const COMMAND_WORDS = {
     help: 'help', ping: 'ping', cite: 'cite', lookup: 'cite', purge: 'purge', ban: 'ban', massban: 'massban', lock: 'lock', unlock: 'unlock',
-    kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage', forward: 'forward',
-    userdms: 'userdms', dms: 'userdms', watchdog: 'watchdog', honeypot: 'honeypot', appeals: 'appeals', appeal: 'appeals', modrole: 'modrole', perms: 'perms', role: 'role', roles: 'roles', modmail: 'modmail', mm: 'modmail', reply: 'reply', r: 'reply', sreply: 'sreply', sr: 'sreply', areply: 'sreply', ar: 'sreply', modreply: 'modreply', mr: 'modreply', close: 'close', serverinfo: 'serverinfo', si: 'serverinfo', server: 'serverinfo', guildinfo: 'serverinfo', whois: 'whois', userinfo: 'whois', ui: 'whois', note: 'note', notes: 'note', modstats: 'modstats', voice: 'voice', move: 'voice', joingate: 'joingate', gate: 'joingate', lockdown: 'lockdown', setlog: 'setlog', logchannels: 'logchannels', prefix: 'prefix', autopurge: 'autopurge', autocorrect: 'autocorrect', requirerule: 'requirerule', messagelogs: 'messagelogs', bancleanup: 'bancleanup', timezone: 'timezone', tz: 'timezone',
+    kick: 'kick', softban: 'softban', mute: 'mute', m: 'mute', timeout: 'mute', unmute: 'unmute', untimeout: 'unmute', unban: 'unban', pardon: 'unban', setnick: 'setnick', nick: 'setnick', slowmode: 'slowmode', slow: 'slowmode', sendmessage: 'sendmessage', say: 'sendmessage', scheduled: 'scheduled', forward: 'forward',
+    userdms: 'userdms', dms: 'userdms', nativeinfractions: 'nativeinfractions', watchdog: 'watchdog', warden: 'warden', sentinel: 'sentinel', vanguard: 'vanguard', banner: 'banner', antiraid: 'antiraid', 'anti-raid': 'antiraid', antinuke: 'antinuke', 'anti-nuke': 'antinuke', honeypot: 'honeypot', appeals: 'appeals', appeal: 'appeals', modrole: 'modrole', perms: 'perms', role: 'role', roles: 'roles', modmail: 'modmail', mm: 'modmail', reply: 'reply', r: 'reply', sreply: 'sreply', sr: 'sreply', areply: 'sreply', ar: 'sreply', modreply: 'modreply', mr: 'modreply', close: 'close', serverinfo: 'serverinfo', si: 'serverinfo', server: 'serverinfo', guildinfo: 'serverinfo', whois: 'whois', userinfo: 'whois', ui: 'whois', avatar: 'avatar', av: 'avatar', avatarconfig: 'avatarconfig', responses: 'responses', invites: 'invites', invite: 'invites', note: 'note', notes: 'note', modstats: 'modstats', voice: 'voice', move: 'voice', joingate: 'joingate', gate: 'joingate', lockdown: 'lockdown', setlog: 'setlog', logchannels: 'logchannels', prefix: 'prefix', autopurge: 'autopurge', autocorrect: 'autocorrect', requirerule: 'requirerule', messagelogs: 'messagelogs', bancleanup: 'bancleanup', timezone: 'timezone', tz: 'timezone',
     audit: 'security-audit', securityaudit: 'security-audit', 'security-audit': 'security-audit', obliterate: 'obliterate',
     rule: 'rule', rules: 'rule', infraction: 'infraction', infractions: 'infraction', inf: 'infraction', warn: 'warn', unwarn: 'unwarn', warns: 'warns', cases: 'infraction', case: 'infraction', modlog: 'infraction', modlogs: 'infraction', history: 'history',
     alias: 'alias', aliases: 'alias'
@@ -5181,9 +6248,9 @@ const RULE_SUBS = { add: 'add', remove: 'remove', rm: 'remove', delete: 'remove'
 const PREFIX_SUBS = { show: 'show', set: 'set', reset: 'reset', default: 'reset' };
 const ON_OFF = { on: 'on', enable: 'on', true: 'on', yes: 'on', off: 'off', disable: 'off', false: 'off', no: 'off' };
 const AUTOPURGE_TARGETS = { commands: 'commands', command: 'commands', parent: 'parent', parents: 'parent', result: 'result', results: 'result', prompt: 'result' };
-const LOG_WORDS = { general: 'general', citation: 'citation', citations: 'citation', purge: 'purge', purges: 'purge', moderation: 'moderation', messages: 'messages', members: 'members', voice: 'voice', server: 'server' };
+const LOG_WORDS = { general: 'general', citation: 'citation', citations: 'citation', purge: 'purge', purges: 'purge', moderation: 'moderation', security: 'security', sec: 'security', blackbox: 'blackbox', bb: 'blackbox', honeypot: 'honeypot', hp: 'honeypot', messages: 'messages', members: 'members', invites: 'invites', invite: 'invites', voice: 'voice', server: 'server' };
 
-const MANAGER_COMMANDS = ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'appeals', 'modrole', 'bancleanup', 'timezone', 'alias', 'rule', 'lock', 'unlock', 'slowmode', 'joingate', 'lockdown'];
+const MANAGER_COMMANDS = ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'avatarconfig', 'responses', 'nativeinfractions', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'appeals', 'modrole', 'bancleanup', 'timezone', 'alias', 'rule', 'lock', 'unlock', 'slowmode', 'joingate', 'warden', 'sentinel', 'lockdown'];
 const COMMAND_PERMS = {
     ban: ['BanMembers', 'Ban Members'],
     massban: ['BanMembers', 'Ban Members'],
@@ -5196,8 +6263,13 @@ const COMMAND_PERMS = {
     role: ['ManageRoles', 'Manage Roles'],
     voice: ['MoveMembers', 'Move Members'],
     'security-audit': ['ManageGuild', 'Manage Server'],
+    banner: ['ManageGuild', 'Manage Server'],
     perms: ['Administrator', 'Administrator'],
+    antiraid: ['ManageGuild', 'Manage Server'],
+    antinuke: ['ManageGuild', 'Manage Server'],
+    vanguard: ['ManageGuild', 'Manage Server'],
     sendmessage: ['Administrator', 'Administrator'],
+    scheduled: ['Administrator', 'Administrator'],
     forward: ['Administrator', 'Administrator'],
     ping: null,
     serverinfo: null,
@@ -5215,10 +6287,10 @@ const defaultPrefix = () => config.prefix || process.env.PREFIX || '!';
 const prefixCache = new Map();
 
 const HELP_GROUPS = [
-    ['moderation', ['ban', 'massban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage', 'forward']],
-    ['members', ['whois', 'note', 'modmail', 'reply', 'modreply', 'close', 'modstats']],
+    ['moderation', ['ban', 'massban', 'unban', 'kick', 'softban', 'mute', 'unmute', 'purge', 'obliterate', 'cite', 'lock', 'unlock', 'lockdown', 'setnick', 'role', 'slowmode', 'voice', 'sendmessage', 'scheduled', 'forward']],
+    ['members', ['whois', 'invites', 'note', 'modmail', 'reply', 'modreply', 'close', 'modstats']],
     ['infractions', ['infraction', 'warn', 'unwarn', 'warns', 'alias']],
-    ['server', ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'watchdog', 'honeypot', 'joingate', 'appeals', 'modrole', 'bancleanup', 'timezone', 'rule', 'perms']],
+    ['server', ['setlog', 'logchannels', 'prefix', 'autopurge', 'autocorrect', 'requirerule', 'messagelogs', 'userdms', 'nativeinfractions', 'watchdog', 'warden', 'sentinel', 'vanguard', 'banner', 'honeypot', 'appeals', 'modrole', 'bancleanup', 'timezone', 'rule', 'perms']],
     ['utility', ['ping', 'help', 'serverinfo', 'roles', 'security-audit']]
 ];
 const COMMAND_HELP = require('./help');
@@ -5245,7 +6317,7 @@ function renderRuleSearch(serverRules, query, page, look) {
 }
 
 function renderRuleList(serverRules, page = 0, { name: serverName = '', icon: serverIcon, showCount = true, query, ruleFilter } = {}) {
-    if (!serverRules.length) return { content: 'no rules set. add one with /rule add.' };
+    if (!serverRules.length) return { content: 'no rules set.' };
     if (!USE_CONTAINERS) return { content: `**configured rules:**\n${serverRules.map(r => `- **${r.id}** (${r.label}): ${r.desc}`).join('\n')}` };
     const entry = (r) => {
         const body = ruleBody(r.text) || r.desc || '';
@@ -5348,7 +6420,7 @@ function renderHelpContainer(prefix, wanted, aliases = null) {
         const [label, ...details] = h.desc.split('\n');
         containerHeader(container, [`## ${prefix}${found.title}`, ...(found.note ? [`-# ${found.note}`] : found.aliasOf ? [`-# alias of \`${prefix}${found.aliasOf}\``] : []), label, quote(details)].join('\n'), okiteIcon());
         const syntax = `${prefix}${found.syntax.replace(/\n/g, `\n${prefix}`)}`;
-        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`**Syntax**\n${codeBlock(syntax)}\n> **needs:** ${h.perm}`));
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`Syntax\n${codeBlock(syntax)}\n> **needs:** ${h.perm}`));
         container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('-# <> required, [] optional'));
         return { flags: V2_FLAG, components: [container] };
     }
@@ -5509,7 +6581,7 @@ function checkAlias(name, command, existing) {
     if (COMMAND_WORDS[name]) return `\`${name}\` is already a command, so it can't be an alias.`;
     if (!existing.has(name) && existing.size >= MAX_ALIASES) return `a server can have at most ${MAX_ALIASES} aliases.`;
     const first = command.trim().split(/\s+/)[0]?.toLowerCase();
-    if (!first || !COMMAND_WORDS[first]) return `the command has to start with one of okite's commands (for example \`infraction add\`), not \`${first || ''}\`.`;
+    if (!first || !COMMAND_WORDS[first]) return `unknown command \`${first || ''}\`.`;
     if (COMMAND_WORDS[first] === 'alias') return 'an alias can\'t run the alias command.';
     if (command.length > 200) return 'command too long (200 chars)';
     return null;
@@ -5621,6 +6693,13 @@ function userConfirmationPayload(message, matches) {
 }
 
 async function confirmUser(message, matches, verb = 'using') {
+    return scopedPurge.withPrompt(message.channelId, message.author.id, () => promptUser(message, matches, verb), async () => {
+        await message.reply('another confirmation is pending in this channel.').catch(() => null);
+        return null;
+    });
+}
+
+async function promptUser(message, matches, verb) {
     const single = matches.length === 1;
     const sent = await message.reply(userConfirmationPayload(message, matches)).catch(() => null);
     if (!sent) return null;
@@ -5653,15 +6732,38 @@ async function confirmUser(message, matches, verb = 'using') {
 }
 
 function extractRuleFlag(text) {
-    const flags = [...text.matchAll(/(?:^|\s)--(?:rule|r)(?=\s|$)/gi)];
+    const flags = [...text.matchAll(/(?:^|\s)(?:--(?:rule|r)|-r)(?=\s|$)/gi)];
     if (!flags.length) return { text, rule: null };
-    if (flags.length > 1) return { error: 'give only one rule with --rule or --r.' };
+    if (flags.length > 1) return { error: 'give only one rule with --rule or -r.' };
     const flag = flags[0];
-    const value = /^\s+(\S+)/.exec(text.slice(flag.index + flag[0].length));
-    if (!value || value[1].startsWith('-')) return { error: 'give a rule ID after --rule or --r.' };
+    const afterFlag = text.slice(flag.index + flag[0].length);
+    const lead = /^\s+/.exec(afterFlag);
+    if (!lead) return { error: 'give a rule ID or `has:<keyword>` after --rule or -r.' };
+    const rest = afterFlag.slice(lead[0].length);
+    let value = '';
+    let consumed = lead[0].length;
+    if (rest[0] === '"' || rest[0] === '\'') {
+        const q = rest[0];
+        const close = rest.indexOf(q, 1);
+        if (close === -1) return { error: 'unclosed quote in --rule value.' };
+        value = rest.slice(1, close).trim();
+        consumed += close + 1;
+    } else if (/^has:(["'])/i.test(rest)) {
+        const q = rest[4];
+        const close = rest.indexOf(q, 5);
+        if (close === -1) return { error: 'unclosed quote in --rule `has:` value.' };
+        value = `has:${rest.slice(5, close)}`;
+        consumed += close + 1;
+    } else {
+        const tok = /^(\S+)/.exec(rest);
+        if (!tok || tok[1].startsWith('-')) return { error: 'give a rule ID or `has:<keyword>` after --rule or -r.' };
+        value = tok[1];
+        consumed += tok[1].length;
+    }
+    if (!value) return { error: 'give a rule ID or `has:<keyword>` after --rule or -r.' };
     const before = text.slice(0, flag.index).trimEnd();
-    const after = text.slice(flag.index + flag[0].length + value[0].length).trimStart();
-    return { rule: value[1], text: [before, after].filter(Boolean).join(' ') };
+    const after = afterFlag.slice(consumed).trimStart();
+    return { rule: value, text: [before, after].filter(Boolean).join(' ') };
 }
 
 async function pickPrefixMember(message, command, target) {
@@ -5679,30 +6781,104 @@ async function pickPrefixMember(message, command, target) {
     const verb = {
         ban: 'banning', unban: 'unbanning', kick: 'kicking', softban: 'softbanning',
         mute: 'muting', unmute: 'unmuting', obliterate: 'obliterating messages from',
-        whois: 'looking up', purge: 'purging messages from', massban: 'selecting'
+        whois: 'looking up', invites: 'looking up', purge: 'purging messages from', massban: 'selecting'
     }[command] ?? 'using';
     const chosen = await confirmUser(message, matches, verb);
     return chosen && { ...chosen, used };
 }
 
+function extractUserFlag(text) {
+    const flags = [...text.matchAll(/(?:^|\s)(?:--users?|-u)(?=\s|$)/g)];
+    if (!flags.length) return { text, user: null };
+    if (flags.length > 1) return { error: 'specify only one user with --user or -u.' };
+    const flag = flags[0];
+    const afterFlag = text.slice(flag.index + flag[0].length);
+    const lead = /^\s+/.exec(afterFlag);
+    if (!lead) return { error: 'give a user after --user or -u.' };
+    const rest = afterFlag.slice(lead[0].length);
+    let value = '';
+    let consumed = lead[0].length;
+    if (rest[0] === '"' || rest[0] === '\'') {
+        const q = rest[0];
+        const close = rest.indexOf(q, 1);
+        if (close === -1) return { error: 'unclosed quote in --user value.' };
+        value = rest.slice(1, close).trim();
+        consumed += close + 1;
+    } else {
+        const tok = /^(\S+)/.exec(rest);
+        if (!tok || tok[1].startsWith('-')) return { error: 'give a user after --user or -u.' };
+        value = tok[1];
+        consumed += tok[1].length;
+    }
+    if (!value) return { error: 'give a user after --user or -u.' };
+    const before = text.slice(0, flag.index).trimEnd();
+    const after = afterFlag.slice(consumed).trimStart();
+    return { user: value, text: [before, after].filter(Boolean).join(' ') };
+}
+
+function moderationText(text, allowNote = false, allowDuration = false) {
+    text = expandModerationOptions(text);
+    const flags = [...text.matchAll(/(?:^|\s)(--(?:reason|duration|duraiton|mn|modnote|silent|rule|r|urgent|quiet|users?)|-[sUu])(?=\s|$)/gi)];
+    const result = { text, reason: null, modNote: null };
+    for (let i = flags.length - 1; i >= 0; i--) {
+        const flag = flags[i];
+        const option = flag[1].toLowerCase();
+        let key;
+        if (option === '--reason') key = 'reason';
+        if (allowNote && ['--mn', '--modnote'].includes(option)) key = 'modNote';
+        if (option === '--duration' || option === '--duraiton') {
+            if (!allowDuration) return { error: 'this command doesn’t take `--duration`.' };
+            key = 'duration';
+        }
+        if (!key) continue;
+        if (result[key]) return { error: `specify \`${flag[1]}\` only once.` };
+        const start = flag.index + flag[0].length;
+        let end = flags[i + 1]?.index ?? text.length;
+        let value = text.slice(start, end).trim();
+        if (!value) return { error: `missing value for \`${flag[1]}\`.` };
+        if (key === 'duration' && !parseDuration(value)) {
+            const token = /^\s+(\S+)/.exec(text.slice(start, end));
+            if (!token || !parseDuration(token[1])) return { error: BAD_DURATION };
+            value = token[1];
+            end = start + token[0].length;
+        }
+        result[key] = value;
+        result.text = result.text.slice(0, flag.index) + result.text.slice(end);
+    }
+    result.text = result.text.trim();
+    return result;
+}
+
 async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false) {
     argText = argText.replace(/(^|\s)[\u2012-\u2015\u2212]+(?=[a-z])/gi, '$1--');
-    const reasonFlag = name === 'ban' ? /(?:^|\s)--reason(?=\s|$)/i.exec(argText) : null;
-    let explicitReason = null;
-    if (reasonFlag) {
-        explicitReason = argText.slice(reasonFlag.index + reasonFlag[0].length).trim();
-        if (!explicitReason) return { error: 'give a reason after --reason.' };
-        argText = argText.slice(0, reasonFlag.index).trim();
-    }
+    if (name === 'modmail' && /^close(?:\s|$)/i.test(argText)) return parsePrefixCommand(message, 'close', restAfter(argText, 1), PREFIX);
     const noteCapable = ['ban', 'kick', 'softban', 'mute', 'unmute', 'infraction'].includes(name);
-    const mnMatch = noteCapable ? argText.match(/(^|\s)--(?:mn|modnote)(?:\s+([\s\S]*))?$/i) : null;
-    const modNote = mnMatch ? (mnMatch[2] || '').trim() || null : null;
-    if (mnMatch) argText = argText.slice(0, mnMatch.index).trim();
+    const reasonCapable = ['ban', 'kick', 'softban', 'mute', 'unmute', 'unban', 'close', 'lockdown'].includes(name)
+        || (name === 'role' && /^(add|give|remove|rm|take)\s/i.test(argText))
+        || (name === 'infraction' && /^(add|new|void|delete|del|remove|rm)\s/i.test(argText));
+    const durationAllowed = name === 'ban' || name === 'mute'
+        || (name === 'role' && /^(add|give)\s/i.test(argText))
+        || (name === 'infraction' && /^(add|new)\s/i.test(argText));
+    const parsedText = reasonCapable ? moderationText(argText, noteCapable, durationAllowed) : { text: argText };
+    if (parsedText.error) return { error: parsedText.error };
+    argText = parsedText.text;
+    const explicitReason = parsedText.reason;
+    const modNote = parsedText.modNote ?? null;
     const silentFlag = /(^|\s)(--silent|-s)(?=\s|$)/gi;
     const silent = noteCapable && /(^|\s)(--silent|-s)(?=\s|$)/i.test(argText);
     if (silent) argText = argText.replace(silentFlag, '$1').trim();
+    let explicitUserToken = null;
+    if (['ban', 'kick', 'softban', 'mute', 'unmute', 'unban', 'obliterate', 'setnick', 'infraction'].includes(name)) {
+        const uFlag = extractUserFlag(argText);
+        if (uFlag.error) return fail(uFlag.error);
+        if (uFlag.user) {
+            explicitUserToken = uFlag.user;
+            argText = uFlag.text;
+        }
+    }
     const args = argText.trim() ? argText.trim().split(/\s+/) : [];
     const values = { silent, modnote: modNote };
+    if (parsedText.duration) values.duration = parsedText.duration;
     let subcommand = null;
     const fail = (error) => ({ error });
 
@@ -5718,45 +6894,87 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
     };
 
     const replyUser = await getReplyAuthor(message);
+    const stripToken = (raw, tok) => raw.replace(new RegExp(`(^|\\s)${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`), '$1').replace(/\s{2,}/g, ' ').trim();
     const takeUser = async (i) => {
+        if (explicitUserToken) {
+            const target = await resolvePrefixUser(explicitUserToken);
+            if (!target) return { user: null, used: 0, error: `user \`${explicitUserToken}\` not found.` };
+            return { user: target, used: 0 };
+        }
         const user = await resolvePrefixUser(args[i]);
         if (user) return { user, used: 1 };
         if (directUser.test(args[i])) return { user: null, used: 0 };
+        const explicitHits = [...new Set(args.slice(i).filter(tok => directUser.test(tok)))];
+        if (explicitHits.length === 1) {
+            const tok = explicitHits[0];
+            const idx = args.indexOf(tok, i);
+            const prefix = args.slice(i, idx);
+            const onlyFlagsOrDur = prefix.every(p => parseDuration(p) || /^(?:--urgent|-U|urgent|--silent|-s)$/i.test(p));
+            if (replyUser && !onlyFlagsOrDur) {
+                return { user: null, used: 0, error: `ambiguous target while replying: put ${tok} right after \`${PREFIX}${name}\` (or put text after \`--reason\`).` };
+            }
+            const target = await resolvePrefixUser(tok);
+            if (!target) return { user: null, used: 0 };
+            if (onlyFlagsOrDur) {
+                args.splice(idx, 1);
+                return { user: target, used: 0, strippedToken: tok };
+            }
+            return { user: target, used: 0, error: `put ${tok} right after \`${PREFIX}${name}\`.` };
+        }
+        if (explicitHits.length > 1 && replyUser) {
+            return { user: null, used: 0, error: `multiple users mentioned while replying: put the target right after \`${PREFIX}${name}\` (or put other mentions after \`--reason\`).` };
+        }
         return { user: replyUser, used: 0 };
     };
 
     if (['ban', 'kick', 'softban', 'mute', 'unmute', 'unban'].includes(name)) {
-        const { user, used } = await takeUser(0);
-        const durationAllowed = name === 'ban' || name === 'mute';
-        if (!user) return fail(`syntax: \`${PREFIX}${name} <user>${durationAllowed ? ' [duration]' : ''}${name === 'ban' ? ' [--urgent]' : ''}${name === 'unmute' || name === 'unban' ? '' : ' [--rule <id>]'}${name === 'unban' ? '' : ' [--silent]'} [reason]${name === 'unban' ? '' : ' [--mn <note>]'}\` (or reply to their message)`);
+        const { user, used, strippedToken, error: targetErr } = await takeUser(0);
+        if (targetErr) return fail(targetErr);
+        if (!user) return fail(`syntax: \`${PREFIX}${name} <user | --user|-u <user>>${durationAllowed ? ' [duration | --duration <time>]' : ''}${name === 'ban' ? ' [--urgent|-U]' : ''}${name === 'unmute' || name === 'unban' ? '' : ' [--rule <id>]'}${name === 'unban' ? '' : ' [--silent]'} [--reason <text>]${name === 'unban' ? '' : ' [-mn <note>]'}\` (or reply to their message)`);
+        if (strippedToken) argText = stripToken(argText, strippedToken);
         values.user = user;
         const extracted = extractRuleFlag(restAfter(argText, used));
         if (extracted.error) return fail(extracted.error);
-        if (extracted.rule && (name === 'unban' || name === 'unmute')) return fail(`--rule and --r only apply when issuing a punishment. ${name} takes a reason.`);
+        if (extracted.rule && (name === 'unban' || name === 'unmute')) return fail(`--rule and -r only apply when issuing a punishment. ${name} takes a reason.`);
         values.rule = extracted.rule;
         const tail = extracted.text.split(/\s+/);
         let i = 0;
         while (tail[i]) {
             const word = tail[i].toLowerCase();
-            if (name === 'ban' && ['--urgent', '-u', 'urgent'].includes(word)) { values.urgent = true; i++; continue; }
-            if (durationAllowed && !values.duration && parseDuration(tail[i])) { values.duration = tail[i]; i++; continue; }
+            if (name === 'ban' && (tail[i] === '-U' || ['--urgent', 'urgent'].includes(word))) { values.urgent = true; i++; continue; }
+            if (durationAllowed && parseDuration(tail[i])) {
+                if (parsedText.duration) return fail('specify the duration only once.');
+                if (values.duration) break;
+                values.duration = tail[i++];
+                continue;
+            }
+            if (!values.rule && !['unmute', 'unban'].includes(name) && /^r?\d+(?:[._]\d+)*$/.test(word)) {
+                values.rule = word;
+                i++;
+                continue;
+            }
             break;
         }
         values.urgent = values.urgent ?? false;
-        values.reason = explicitReason ?? (restAfter(extracted.text, i) || null);
+        const raw = restAfter(extracted.text, i);
+        if (explicitReason && raw) return fail('put the full reason after `--reason`.');
+        values.reason = explicitReason || raw || null;
         return { commandName: name, subcommand, values };
     }
 
     if (name === 'obliterate') {
-        const { user } = await takeUser(0);
+        const { user, error: targetErr } = await takeUser(0);
+        if (targetErr) return fail(targetErr);
         if (!user) return fail(`syntax: \`${PREFIX}obliterate <user>\` (or reply to their message)`);
         values.user = user;
         return { commandName: 'obliterate', subcommand, values };
     }
 
     if (name === 'setnick') {
-        const { user, used } = await takeUser(0);
+        const { user, used, strippedToken, error: targetErr } = await takeUser(0);
+        if (targetErr) return fail(targetErr);
         if (!user) return fail(`syntax: \`${PREFIX}setnick <user> <nickname>\` (or reply to their message)`);
+        if (strippedToken) argText = stripToken(argText, strippedToken);
         values.user = user;
         values.nickname = restAfter(argText, used) || null;
         return { commandName: 'setnick', subcommand, values };
@@ -5772,13 +6990,33 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         return { commandName: 'slowmode', subcommand: 'set', values };
     }
 
+    if (name === 'scheduled') {
+        const sub = (args[0] || 'list').toLowerCase();
+        if (['list', 'ls'].includes(sub)) return { commandName: 'scheduled', subcommand: 'list', values };
+        if (['cancel', 'rm', 'delete', 'del'].includes(sub)) {
+            if (!args[1]) return fail(`syntax: \`${PREFIX}scheduled cancel <id>\``);
+            values.id = args[1].trim();
+            return { commandName: 'scheduled', subcommand: 'cancel', values };
+        }
+        return fail(`syntax: \`${PREFIX}scheduled [list]\` or \`${PREFIX}scheduled cancel <id>\``);
+    }
+
     if (name === 'sendmessage') {
-        const channel = resolvePrefixChannel(message.guild, args[0]);
-        const text = restAfter(argText, 1);
+        if (args[0]?.toLowerCase() === 'cancel' && /^[0-9a-f-]{6,36}$/i.test(args[1] || '') && !message.attachments.size && args.length === 2) {
+            values.id = args[1].trim();
+            return { commandName: 'scheduled', subcommand: 'cancel', values };
+        }
+        const explicit = args[0] ? resolvePrefixChannel(message.guild, args[0]) : null;
+        const channel = explicit || message.channel;
+        const rawBody = explicit ? restAfter(argText, 1) : argText;
+        const extracted = extractScheduleFlag(rawBody);
+        if (extracted.error) return fail(extracted.error);
+        const text = extracted.text;
         const files = [...message.attachments.values()].slice(0, RELAY_FILE_SLOTS.length);
-        if (!channel || (!text && !files.length)) return fail(`syntax: \`${PREFIX}sendmessage #channel [message]\` (attach pictures, videos or files to your message to relay them)`);
+        if (!channel?.isTextBased?.() || (!text && !files.length)) return fail(`syntax: \`${PREFIX}sendmessage [#channel] [message] [--schedule|-s <time>]\` (attach pictures, videos or files to your message to relay them)`);
         values.channel = channel;
         values.message = text || null;
+        if (extracted.schedule) values.schedule = extracted.schedule;
         files.forEach((file, i) => { values[RELAY_FILE_SLOTS[i]] = file; });
         return { commandName: 'sendmessage', subcommand, values };
     }
@@ -5828,7 +7066,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
     if (name === 'close') {
         const quiet = /(^|\s)(--silent|-s)(?=\s|$)/i;
         values.silent = quiet.test(argText);
-        values.reason = argText.replace(quiet, '$1').trim() || null;
+        values.reason = explicitReason || argText.replace(quiet, '$1').trim() || null;
         return { commandName: 'modmail', subcommand: 'close', values };
     }
 
@@ -5837,6 +7075,15 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         const syntax = `syntax: \`${PREFIX}modmail\` to show, \`${PREFIX}modmail setup #channel\`, \`${PREFIX}modmail off\`, \`${PREFIX}modmail greeting <text|reset>\`, \`${PREFIX}modmail closing <text|reset>\`, \`${PREFIX}modmail block|unblock @user\` or \`${PREFIX}modmail open @user <message>\``;
         if (!first || ['settings', 'show'].includes(first)) return { commandName: 'modmail', subcommand: 'settings', values };
         if (first === 'off') return { commandName: 'modmail', subcommand: 'off', values };
+        if (first === 'panel') {
+            const next = args[1]?.toLowerCase();
+            if (next === 'off' || next === 'disable') { values.off = true; return { commandName: 'modmail', subcommand: 'panel', values }; }
+            if (next === 'customize' || next === 'edit') { values.customize = true; return { commandName: 'modmail', subcommand: 'panel', values }; }
+            const channel = resolvePrefixChannel(message.guild, args[1]);
+            if (!channel) return fail(`syntax: \`${PREFIX}modmail panel #channel\`, \`${PREFIX}modmail panel customize\` or \`${PREFIX}modmail panel off\``);
+            values.channel = channel;
+            return { commandName: 'modmail', subcommand: 'panel', values };
+        }
         if (first === 'setup') {
             const channel = resolvePrefixChannel(message.guild, args[1]);
             if (!channel) return fail(syntax);
@@ -5871,11 +7118,72 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         return fail(syntax);
     }
 
+    if (name === 'avatarconfig') {
+        const state = sub(args[0], { ...ON_OFF, status: 'show', show: 'show' });
+        if (state.error) return fail(state.error);
+        if (state.value === 'on' || state.value === 'off') values.enabled = state.value === 'on';
+        else if (state.value !== undefined && state.value !== 'show') return fail(`syntax: \`${PREFIX}avatarconfig [on|off]\``);
+        return { commandName: 'avatarconfig', subcommand: null, values };
+    }
+    if (name === 'responses') {
+        const state = sub(args[0], { ...ON_OFF, status: 'show', show: 'show' });
+        if (state.error) return fail(state.error);
+        if (state.value === 'on' || state.value === 'off') values.enabled = state.value === 'on';
+        else if (state.value !== undefined && state.value !== 'show') return fail(`syntax: \`${PREFIX}responses [on|off]\``);
+        return { commandName: 'responses', subcommand: null, values };
+    }
+    if (name === 'nativeinfractions') {
+        const first = args[0]?.toLowerCase();
+        if (!first || first === 'status' || first === 'show') return { commandName: 'nativeinfractions', subcommand: null, values };
+        const keyMap = { ban: 'bans', bans: 'bans', kick: 'kicks', kicks: 'kicks', mute: 'mutes', mutes: 'mutes' };
+        const key = keyMap[first];
+        const state = args[1] ? ON_OFF[args[1].toLowerCase()] : null;
+        if (!key || !state) return fail(`syntax: \`${PREFIX}nativeinfractions [bans|kicks|mutes on|off]\``);
+        values[key] = state === 'on';
+        return { commandName: 'nativeinfractions', subcommand: null, values };
+    }
+
+    if (name === 'avatar') {
+        const first = args[0]?.toLowerCase();
+        if (ON_OFF[first] && args.length === 1) {
+            values.enabled = ON_OFF[first] === 'on';
+            return { commandName: 'avatarconfig', subcommand: null, values };
+        }
+        const raw = argText.replace(/^(?:--user|-u)\s+/i, '').trim();
+        if (raw) {
+            const user = await resolvePrefixUser(raw);
+            if (!user) return fail('user not found.');
+            values.user = user;
+        }
+        return { commandName: 'avatar', subcommand: null, values };
+    }
+
     if (name === 'whois') {
         const { user } = await takeUser(0);
         if (args.length && !user) return fail('user not found.');
         values.user = user ?? message.author;
         return { commandName: 'whois', subcommand, values };
+    }
+
+    if (name === 'invites') {
+        const first = args[0]?.toLowerCase();
+        if (!first) {
+            values.user = message.author;
+            return { commandName: 'invites', subcommand: 'user', values };
+        }
+        if (['top', 'lb', 'leaderboard'].includes(first)) {
+            return { commandName: 'invites', subcommand: 'leaderboard', values };
+        }
+        if (['source', 'from', 'who'].includes(first)) {
+            const { user } = await takeUser(1);
+            if (!user) return fail(`syntax: \`${PREFIX}invites source <user>\``);
+            values.user = user;
+            return { commandName: 'invites', subcommand: 'source', values };
+        }
+        const { user } = await takeUser(0);
+        if (!user) return fail('user not found.');
+        values.user = user;
+        return { commandName: 'invites', subcommand: 'user', values };
     }
 
     if (name === 'note') {
@@ -5930,22 +7238,189 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         return { commandName: 'voice', subcommand: 'move', values };
     }
 
+    if (name === 'warden') {
+        const first = args[0]?.toLowerCase();
+        if (!first || first === 'status') { values.__group = 'overview'; return { commandName: 'warden', subcommand: 'status', values }; }
+        if (first === 'gate' || first === 'joingate') return parsePrefixCommand(message, 'joingate', restAfter(argText, 1), PREFIX);
+        if (first === 'antiraid' || first === 'anti-raid') return parsePrefixCommand(message, 'antiraid', restAfter(argText, 1), PREFIX);
+        if (first === 'velocity') {
+            const sub = args[1]?.toLowerCase();
+            values.__group = 'velocity';
+            if (!sub || sub === 'status') return { commandName: 'warden', subcommand: 'status', values };
+            if (ON_OFF[sub] === 'on') return { commandName: 'warden', subcommand: 'on', values };
+            if (ON_OFF[sub] === 'off') return { commandName: 'warden', subcommand: 'off', values };
+            if (sub === 'joins' && /^\d+$/.test(args[2] || '')) { values.count = Number(args[2]); return { commandName: 'warden', subcommand: 'joins', values }; }
+            if (sub === 'window' && /^\d+$/.test(args[2] || '')) { values.seconds = Number(args[2]); return { commandName: 'warden', subcommand: 'window', values }; }
+            if (sub === 'churn' && /^\d+$/.test(args[2] || '')) { values.count = Number(args[2]); return { commandName: 'warden', subcommand: 'churn', values }; }
+            if (sub === 'pingmodrole' && ON_OFF[args[2]?.toLowerCase()]) { values.enabled = ON_OFF[args[2].toLowerCase()] === 'on'; return { commandName: 'warden', subcommand: 'pingmodrole', values }; }
+            return fail(`syntax: \`${PREFIX}warden velocity [status|on|off|joins <4-50>|window <5-120>|churn <2-10>|pingmodrole on|off]\``);
+        }
+        return fail(`syntax: \`${PREFIX}warden gate ...\`, \`${PREFIX}warden antiraid ...\` or \`${PREFIX}warden velocity ...\``);
+    }
+
+    if (name === 'sentinel') {
+        const first = args[0]?.toLowerCase();
+        if (!first || first === 'status') return { commandName: 'sentinel', subcommand: 'status', values };
+        if (ON_OFF[first] === 'on') return { commandName: 'sentinel', subcommand: 'on', values };
+        if (ON_OFF[first] === 'off') return { commandName: 'sentinel', subcommand: 'off', values };
+        if (first === 'flood' && /^\d+$/.test(args[1] || '')) {
+            values.count = Number(args[1]);
+            if (args[2] && /^\d+$/.test(args[2])) values.seconds = Number(args[2]);
+            return { commandName: 'sentinel', subcommand: 'flood', values };
+        }
+        if ((first === 'duplicate-payloads' || first === 'duplicate' || first === 'dup') && /^\d+$/.test(args[1] || '')) {
+            values.count = Number(args[1]);
+            if (args[2] && /^\d+$/.test(args[2])) values.seconds = Number(args[2]);
+            if (args[3] && /^\d+$/.test(args[3])) values.minlength = Number(args[3]);
+            return { commandName: 'sentinel', subcommand: 'duplicate-payloads', values };
+        }
+        if (first === 'wall' && /^\d+$/.test(args[1] || '')) { values.lines = Number(args[1]); return { commandName: 'sentinel', subcommand: 'wall', values }; }
+        if (first === 'chars' && /^\d+$/.test(args[1] || '')) { values.count = Number(args[1]); return { commandName: 'sentinel', subcommand: 'chars', values }; }
+        if (first === 'threads' && /^\d+$/.test(args[1] || '')) { values.count = Number(args[1]); return { commandName: 'sentinel', subcommand: 'threads', values }; }
+        if (first === 'voice' && /^\d+$/.test(args[1] || '')) { values.joins = Number(args[1]); return { commandName: 'sentinel', subcommand: 'voice', values }; }
+        if (first === 'mentions' && /^\d+$/.test(args[1] || '')) { values.count = Number(args[1]); return { commandName: 'sentinel', subcommand: 'mentions', values }; }
+        if (first === 'files' && ON_OFF[args[1]?.toLowerCase()]) { values.enabled = ON_OFF[args[1].toLowerCase()] === 'on'; return { commandName: 'sentinel', subcommand: 'files', values }; }
+        if (first === 'pingmodrole' && ON_OFF[args[1]?.toLowerCase()]) { values.enabled = ON_OFF[args[1].toLowerCase()] === 'on'; return { commandName: 'sentinel', subcommand: 'pingmodrole', values }; }
+        if (first === 'action' && ['mute', 'warn', 'kick', 'softban'].includes(args[1]?.toLowerCase())) {
+            values.type = args[1].toLowerCase();
+            if (args[2]) values.duration = args[2];
+            return { commandName: 'sentinel', subcommand: 'action', values };
+        }
+        return fail(`syntax: \`${PREFIX}sentinel [status|on|off|flood <3-20> [2-60]|duplicate-payloads <0|2-20> [2-120] [min]|wall <0|5-200>|chars <0-4000>|threads <0|2-20>|voice <0|2-30>|mentions <2-30>|files on|off|pingmodrole on|off|action mute|warn|kick|softban [dur]]\``);
+    }
+
+    if (name === 'vanguard') {
+        const first = args[0]?.toLowerCase();
+        if (!first || first === 'status') { values.__group = 'overview'; return { commandName: 'vanguard', subcommand: 'status', values }; }
+        if (first === 'antinuke' || first === 'anti-nuke') return parsePrefixCommand(message, 'antinuke', restAfter(argText, 1), PREFIX);
+        if (first === 'integrity') {
+            const sub = args[1]?.toLowerCase();
+            values.__group = 'integrity';
+            if (!sub || sub === 'status') return { commandName: 'vanguard', subcommand: 'status', values };
+            if (ON_OFF[sub] === 'on') return { commandName: 'vanguard', subcommand: 'on', values };
+            if (ON_OFF[sub] === 'off') return { commandName: 'vanguard', subcommand: 'off', values };
+            if (['bots', 'kickbots', 'webhooks', 'deletewebhooks', 'perms'].includes(sub) && ON_OFF[args[2]?.toLowerCase()]) {
+                values.enabled = ON_OFF[args[2].toLowerCase()] === 'on';
+                return { commandName: 'vanguard', subcommand: sub, values };
+            }
+            if (sub === 'creates' && /^\d+$/.test(args[2] || '')) { values.limit = Number(args[2]); return { commandName: 'vanguard', subcommand: 'creates', values }; }
+            return fail(`syntax: \`${PREFIX}vanguard integrity [status|on|off|bots|kickbots|webhooks|deletewebhooks|perms on|off|creates <1-20>]\``);
+        }
+        return fail(`syntax: \`${PREFIX}vanguard antinuke ...\` or \`${PREFIX}vanguard integrity ...\``);
+    }
+
     if (name === 'joingate') {
         const first = args[0]?.toLowerCase();
-        const syntax = `syntax: \`${PREFIX}joingate\` to show, \`${PREFIX}joingate on|off\`, \`${PREFIX}joingate days <1-365>\`, \`${PREFIX}joingate action kick|mute|log\`, \`${PREFIX}joingate mute <duration>\`, \`${PREFIX}joingate noavatar on|off\` or \`${PREFIX}joingate allow|unallow @user\``;
-        if (!first || first === 'show') return { commandName: 'joingate', subcommand, values };
+        const syntax = `syntax: \`${PREFIX}joingate\` to show, \`${PREFIX}joingate on|off\`, \`${PREFIX}joingate days <1-365>\`, \`${PREFIX}joingate action kick|mute|log\`, \`${PREFIX}joingate mute <duration>\`, \`${PREFIX}joingate noavatar on|off\`, \`${PREFIX}joingate quips on|off\`, \`${PREFIX}joingate whitelist|unblacklist @user\` or \`${PREFIX}joingate blacklist @user [reason]\``;
+        if (!first || first === 'show' || first === 'status') return { commandName: 'joingate', subcommand, values };
         if (ON_OFF[first]) { values.enabled = ON_OFF[first] === 'on'; return { commandName: 'joingate', subcommand, values }; }
         if (first === 'days' && /^\d+$/.test(args[1] || '')) { values.days = Number(args[1]); return { commandName: 'joingate', subcommand, values }; }
         if (first === 'action' && ['kick', 'mute', 'log'].includes(args[1]?.toLowerCase())) { values.action = args[1].toLowerCase(); return { commandName: 'joingate', subcommand, values }; }
         if (first === 'mute' && args[1]) { values.mute = args[1]; return { commandName: 'joingate', subcommand, values }; }
         if (first === 'noavatar' && ON_OFF[args[1]?.toLowerCase()]) { values.noavatar = ON_OFF[args[1].toLowerCase()] === 'on'; return { commandName: 'joingate', subcommand, values }; }
-        if (first === 'allow' || first === 'unallow') {
+        if (first === 'quips' && ON_OFF[args[1]?.toLowerCase()]) { values.quips = ON_OFF[args[1].toLowerCase()] === 'on'; return { commandName: 'joingate', subcommand, values }; }
+        if (['whitelist', 'blacklist', 'unblacklist', 'allow', 'unallow'].includes(first)) {
             const user = await resolvePrefixUser(args[1]);
             if (!user) return fail(syntax);
-            values[first] = user;
+            const key = (first === 'allow' || first === 'whitelist') ? 'whitelist' : first === 'unblacklist' ? 'unblacklist' : first === 'unallow' ? 'unallow' : 'blacklist';
+            values[key] = user;
+            if (key === 'blacklist') {
+                const reasonText = restAfter(argText, 2).trim();
+                if (reasonText) values.reason = reasonText.slice(0, 200);
+            }
             return { commandName: 'joingate', subcommand, values };
         }
         return fail(syntax);
+    }
+
+    if (name === 'antinuke') {
+        const first = args[0]?.toLowerCase();
+        if (!first || first === 'status') return { commandName: 'antinuke', subcommand: 'status', values };
+        if (ON_OFF[first] === 'on') return { commandName: 'antinuke', subcommand: 'on', values };
+        if (ON_OFF[first] === 'off') return { commandName: 'antinuke', subcommand: 'off', values };
+        if (first === 'proxy') {
+            const state = ON_OFF[args[1]?.toLowerCase()];
+            if (!state) return fail(`syntax: \`${PREFIX}antinuke proxy on|off\``);
+            values.enabled = state === 'on';
+            return { commandName: 'antinuke', subcommand: 'proxy', values };
+        }
+        if (first === 'strip') {
+            const state = ON_OFF[args[1]?.toLowerCase()];
+            if (!state) return fail(`syntax: \`${PREFIX}antinuke strip on|off\``);
+            values.enabled = state === 'on';
+            return { commandName: 'antinuke', subcommand: 'strip', values };
+        }
+        if (first === 'includeadmins') {
+            const state = ON_OFF[args[1]?.toLowerCase()];
+            if (!state) return fail(`syntax: \`${PREFIX}antinuke includeadmins on|off\``);
+            values.enabled = state === 'on';
+            return { commandName: 'antinuke', subcommand: 'includeadmins', values };
+        }
+        if (first === 'limits') {
+            const b = args[1] !== undefined ? Number(args[1]) : null;
+            const k = args[2] !== undefined ? Number(args[2]) : null;
+            const w = args[3] !== undefined ? Number(args[3]) : null;
+            const m = args[4] !== undefined ? Number(args[4]) : null;
+            const mw = args[5] !== undefined ? Number(args[5]) : null;
+            if ((b !== null && (!Number.isInteger(b) || b < 1 || b > 50)) || (k !== null && (!Number.isInteger(k) || k < 1 || k > 50)) || (w !== null && (!Number.isInteger(w) || w < 1 || w > 60)) || (m !== null && (!Number.isInteger(m) || m < 1 || m > 100)) || (mw !== null && (!Number.isInteger(mw) || mw < 1 || mw > 180)) || (b === null && k === null && w === null && m === null && mw === null)) {
+                return fail(`syntax: \`${PREFIX}antinuke limits <bans 1-50> [kicks 1-50] [window 1-60] [mutes 1-100] [mutewindow 1-180]\``);
+            }
+            if (b !== null) values.bans = b;
+            if (k !== null) values.kicks = k;
+            if (w !== null) values.window = w;
+            if (m !== null) values.mutes = m;
+            if (mw !== null) values.mutewindow = mw;
+            return { commandName: 'antinuke', subcommand: 'limits', values };
+        }
+        if (first === 'restore') {
+            const target = readTarget(restAfter(argText, 1));
+            if (!target?.name) return fail(`syntax: \`${PREFIX}antinuke restore <@user|id>\``);
+            const u = await resolvePrefixUser(target.name);
+            if (!u) return fail('user not found.');
+            values.user = u;
+            return { commandName: 'antinuke', subcommand: 'restore', values };
+        }
+        return fail(`syntax: \`${PREFIX}antinuke [status|on|off|proxy|strip|includeadmins|limits|restore]\``);
+    }
+
+    if (name === 'antiraid') {
+        const first = args[0]?.toLowerCase();
+        if (!first || first === 'status') return { commandName: 'antiraid', subcommand: 'status', values };
+        if (ON_OFF[first] === 'on') return { commandName: 'antiraid', subcommand: 'on', values };
+        if (ON_OFF[first] === 'off') return { commandName: 'antiraid', subcommand: 'off', values };
+        if (first === 'lift') return { commandName: 'antiraid', subcommand: 'lift', values };
+        if (first === 'threshold') {
+            const n = Number(args[1]);
+            if (!Number.isInteger(n) || n < 2 || n > 20) return fail(`syntax: \`${PREFIX}antiraid threshold <2-20>\``);
+            values.joins = n;
+            return { commandName: 'antiraid', subcommand: 'threshold', values };
+        }
+        if (first === 'window') {
+            const n = Number(args[1]);
+            if (!Number.isInteger(n) || n < 10 || n > 600) return fail(`syntax: \`${PREFIX}antiraid window <10-600>\``);
+            values.seconds = n;
+            return { commandName: 'antiraid', subcommand: 'window', values };
+        }
+        if (first === 'chain') {
+            const st = ON_OFF[args[1]?.toLowerCase()];
+            if (!st) return fail(`syntax: \`${PREFIX}antiraid chain on|off\``);
+            values.enabled = st === 'on';
+            return { commandName: 'antiraid', subcommand: 'chain', values };
+        }
+        if (first === 'slowmode') {
+            const raw = args[1]?.toLowerCase();
+            const n = raw === 'off' ? 0 : Number(raw);
+            if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 60))) return fail(`syntax: \`${PREFIX}antiraid slowmode <5-60|off>\``);
+            values.seconds = n;
+            return { commandName: 'antiraid', subcommand: 'slowmode', values };
+        }
+        if (first === 'pingmodrole') {
+            const st = ON_OFF[args[1]?.toLowerCase()];
+            if (!st) return fail(`syntax: \`${PREFIX}antiraid pingmodrole on|off\``);
+            values.enabled = st === 'on';
+            return { commandName: 'antiraid', subcommand: 'pingmodrole', values };
+        }
+        return fail(`syntax: \`${PREFIX}antiraid [status|on|off|threshold|window|chain|slowmode|pingmodrole|lift]\``);
     }
 
     if (name === 'lockdown') {
@@ -5955,16 +7430,16 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
             const quiet = /(^|\s)--quiet(?=\s|$)/i;
             const rest = restAfter(argText, 1);
             values.notice = !quiet.test(rest);
-            values.reason = rest.replace(quiet, '$1').trim() || null;
+            values.reason = explicitReason || rest.replace(quiet, '$1').trim() || null;
             return { commandName: 'lockdown', subcommand: 'on', values };
         }
         if (ON_OFF[first] === 'off') return { commandName: 'lockdown', subcommand: 'off', values };
-        return fail(`syntax: \`${PREFIX}lockdown on [reason] [--quiet]\`, \`${PREFIX}lockdown off\` or \`${PREFIX}lockdown\` for the status`);
+        return fail(`syntax: \`${PREFIX}lockdown on [--reason <text>] [--quiet]\`, \`${PREFIX}lockdown off\` or \`${PREFIX}lockdown\` for the status`);
     }
 
     if (name === 'role') {
         const first = args[0]?.toLowerCase();
-        const syntax = `syntax: \`${PREFIX}role add @user <role> [duration]\`, \`${PREFIX}role remove @user <role>\` or \`${PREFIX}role create <name> [#color]\``;
+        const syntax = `syntax: \`${PREFIX}role add @user <role> [duration | --duration <time>] [--reason <text>]\`, \`${PREFIX}role remove @user <role> [--reason <text>]\` or \`${PREFIX}role create <name> [#color]\``;
         if (first === 'create' || first === 'new') {
             const rest = args.slice(1);
             if (/^#?[0-9a-f]{6}$/i.test(rest.at(-1) || '') && rest.length > 1) values.color = rest.pop();
@@ -5979,6 +7454,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         const lastWord = args.length > 3 ? args.at(-1) : null;
         const length = sub === 'add' && lastWord ? parseDuration(lastWord) : null;
         if (length && !length.permanent) {
+            if (parsedText.duration) return fail('specify the duration only once.');
             values.duration = lastWord;
             roleText = args.slice(2, -1).join(' ').trim();
         }
@@ -5988,6 +7464,7 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         if (!user || !roleId || !message.guild.roles.cache.has(roleId)) return fail(syntax);
         values.user = user;
         values.role = roleId;
+        values.reason = explicitReason;
         return { commandName: 'role', subcommand: sub, values };
     }
 
@@ -6008,23 +7485,27 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         if (!first || first === 'show') return { commandName: 'watchdog', subcommand, values };
         if (ON_OFF[first]) values.enabled = ON_OFF[first] === 'on';
         else if (['channels', 'seconds'].includes(first) && /^\d+$/.test(args[1] || '')) values[first] = Number(args[1]);
+        else if (['minchars', 'chars', 'minlength'].includes(first) && /^\d+$/.test(args[1] || '')) values.minchars = Number(args[1]);
         else if (first === 'mute' && args[1]) values.mute = args[1];
         else if (first === 'action' && WATCHDOG_ACTIONS.includes(args[1]?.toLowerCase())) values.action = args[1].toLowerCase();
-        else return fail(`syntax: \`${PREFIX}watchdog\` to show, \`${PREFIX}watchdog on|off\`, \`${PREFIX}watchdog action mute|softban|kick|ban\`, \`${PREFIX}watchdog channels <2-10>\`, \`${PREFIX}watchdog seconds <5-300>\` or \`${PREFIX}watchdog mute <duration>\``);
+        else if (first === 'pingmodrole' && ON_OFF[args[1]?.toLowerCase()]) values.pingmodrole = ON_OFF[args[1].toLowerCase()] === 'on';
+        else return fail(`syntax: \`${PREFIX}watchdog\` to show, \`${PREFIX}watchdog on|off\`, \`${PREFIX}watchdog action mute|softban|kick|ban\`, \`${PREFIX}watchdog channels <2-10>\`, \`${PREFIX}watchdog seconds <5-300>\`, \`${PREFIX}watchdog minchars <1-200>\`, \`${PREFIX}watchdog mute <duration>\` or \`${PREFIX}watchdog pingmodrole on|off\``);
         return { commandName: 'watchdog', subcommand, values };
     }
 
     if (name === 'honeypot') {
         const first = args[0]?.toLowerCase();
         if (!first || first === 'show') return { commandName: 'honeypot', subcommand, values };
-        if (first === 'off') { values.off = true; return { commandName: 'honeypot', subcommand, values }; }
+        if (ON_OFF[first] === 'off') { values.off = true; return { commandName: 'honeypot', subcommand, values }; }
+        if (ON_OFF[first] === 'on') { values.off = false; return { commandName: 'honeypot', subcommand, values }; }
+        if (first === 'customize' || first === 'edit') { values.customize = true; return { commandName: 'honeypot', subcommand, values }; }
         for (let i = 0; i < args.length; i++) {
             const word = args[i];
             const channel = resolvePrefixChannel(message.guild, word);
             if (channel) values.channel = channel;
             else if (['softban', 'ban', 'mute'].includes(word.toLowerCase())) values.action = word.toLowerCase();
             else if (word.toLowerCase() === 'invite' && ON_OFF[args[i + 1]?.toLowerCase()]) values.invite = ON_OFF[args[++i].toLowerCase()] === 'on';
-            else return fail(`syntax: \`${PREFIX}honeypot\` to show, \`${PREFIX}honeypot #channel [softban|ban|mute]\`, \`${PREFIX}honeypot invite on|off\` or \`${PREFIX}honeypot off\``);
+            else return fail(`syntax: \`${PREFIX}honeypot\` to show, \`${PREFIX}honeypot on|off\`, \`${PREFIX}honeypot #channel [softban|ban|mute]\` or \`${PREFIX}honeypot invite on|off\``);
         }
         return { commandName: 'honeypot', subcommand, values };
     }
@@ -6161,22 +7642,25 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
     }
 
     if (name === 'rule') {
-        const picked = sub(args[0], RULE_SUBS);
+        const first = args[0]?.toLowerCase();
+        const isSub = Boolean(first && RULE_SUBS[first]);
+        const picked = isSub ? sub(args[0], RULE_SUBS) : (!first || /^(--has|-h)$/.test(first) || /^r?\d+(?:[._]\d+)*$/i.test(first) ? { value: 'list' } : sub(args[0], RULE_SUBS));
         if (picked.error) return fail(picked.error);
         subcommand = picked.value?.toLowerCase();
+        const base = isSub ? 1 : 0;
         if (subcommand === 'remove') {
             values.id = args[1];
-            if (!values.id) return fail(`syntax: \`${PREFIX}rule remove <id>\``);
+            if (!values.id) return fail(`syntax: \`${PREFIX}rule remove <id|all>\``);
         } else if (subcommand === 'list') {
-            if (args[1]?.toLowerCase() === '--has') {
-                values.query = restAfter(argText, 2).trim().replace(/^"([^"]+)"$/, '$1').trim();
-                if (!values.query) return fail(`syntax: \`${PREFIX}rule list --has <word or phrase>\``);
+            if (/^(--has|-h)$/i.test(args[base] || '')) {
+                values.query = restAfter(argText, base + 1).trim().replace(/^"([^"]+)"$/, '$1').trim();
+                if (!values.query) return fail(`syntax: \`${PREFIX}rule [list] --has|-h <word or phrase>\``);
                 if (Buffer.byteLength(values.query) > RULE_SEARCH_MAX_BYTES) return fail('search phrase is too long. use a shorter word or phrase.');
             } else {
-                values.id = restAfter(argText, 1) || null;
+                values.id = restAfter(argText, base) || null;
             }
         } else if (subcommand !== 'add') {
-            return fail(`syntax: \`${PREFIX}rule list [id]\` or \`${PREFIX}rule remove <id>\``);
+            return fail(`syntax: \`${PREFIX}rule [list] [id | --has|-h <word or phrase>]\` or \`${PREFIX}rule remove <id|all>\``);
         }
         return { commandName: 'rule', subcommand, values };
     }
@@ -6196,17 +7680,24 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
         subcommand = args[0]?.toLowerCase();
         if (['view', 'edit', 'void', 'restore', 'delete'].includes(subcommand)) {
             values.id = Number.parseInt(String(args[1] ?? '').replace(/^#/, ''), 10);
-            if (!Number.isInteger(values.id) || values.id < 1) return fail(`syntax: \`${PREFIX}infraction ${subcommand} <id>${subcommand === 'edit' || subcommand === 'void' ? ' <reason>' : ''}${subcommand === 'void' || subcommand === 'delete' ? ' [--silent] [--mn <note>]' : ''}\`${subcommand === 'view' ? ` (for a user's history use \`${PREFIX}infraction user @user\`)` : ''}`);
-            if (subcommand === 'edit' || subcommand === 'void') {
-                values.reason = restAfter(argText, 2);
-                if (!values.reason) return fail(`a reason is required: \`${PREFIX}infraction ${subcommand} ${values.id} <reason>\``);
+            if (subcommand === 'edit') {
+                if (!/^#?[1-9]\d*$/.test(args[1] || '') || !args[2]) return fail(`syntax: \`${PREFIX}infraction edit <id> [--rule <id|none>] [--reason <text>] [--duration <time>] [--silent]\``);
+                const edit = editArgs(restAfter(argText, 2));
+                if (edit.error) return fail(edit.error);
+                Object.assign(values, edit);
+            } else if (!Number.isInteger(values.id) || values.id < 1) return fail(`syntax: \`${PREFIX}infraction ${subcommand} <id>${subcommand === 'void' ? ' --reason <text>' : ''}${subcommand === 'void' || subcommand === 'delete' ? ' [--silent] [-mn <note>]' : ''}\`${subcommand === 'view' ? ` (for a user's history use \`${PREFIX}infraction user @user\`)` : ''}`);
+            if (subcommand === 'void') {
+                values.reason = explicitReason || restAfter(argText, 2);
+                if (!values.reason) return fail(`a reason is required: \`${PREFIX}infraction ${subcommand} ${values.id} --reason <text>\``);
             }
         } else if (subcommand === 'user' || subcommand === 'moderator') {
             const { user } = await takeUser(1);
             if (!user) return fail(`syntax: \`${PREFIX}infraction ${subcommand} <user>\` (or reply to their message)`);
             values.user = user;
         } else if (subcommand === 'add') {
-            const { user, used } = await takeUser(1);
+            const { user, used, strippedToken, error: targetErr } = await takeUser(1);
+            if (targetErr) return fail(targetErr);
+            if (strippedToken) argText = stripToken(argText, strippedToken);
             values.user = user;
             const extracted = extractRuleFlag(restAfter(argText, 1 + used));
             if (extracted.error) return fail(extracted.error);
@@ -6220,7 +7711,12 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
                     values.rule = tail[skip++];
                     continue;
                 }
-                if (!values.duration && parseDuration(tail[skip])) { values.duration = tail[skip++]; continue; }
+                if (parseDuration(tail[skip])) {
+                    if (parsedText.duration) return fail('specify the duration only once.');
+                    if (values.duration) break;
+                    values.duration = tail[skip++];
+                    continue;
+                }
                 break;
             }
             let reasonText = restAfter(extracted.text, skip);
@@ -6228,8 +7724,9 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
                 const words = reasonText.split(/\s+/);
                 if (parseDuration(words.at(-1))) { values.duration = words.pop(); reasonText = words.join(' '); }
             }
-            values.reason = reasonText || null;
-            if (!values.user) return fail(`syntax: \`${PREFIX}infraction add <user> [rule|custom] [duration] [--silent] [reason] [--mn <note>]\` (no reason is recorded as "not specified", no duration as permanent)`);
+            if (explicitReason && reasonText) return fail('put the full reason after `--reason`.');
+            values.reason = explicitReason || reasonText || null;
+            if (!values.user) return fail(`syntax: \`${PREFIX}infraction add <user> [rule|custom] [duration | --duration <time>] [--silent] [--reason <text>] [-mn <note>]\` (no reason is recorded as "not specified", no duration as permanent)`);
             const parent = used === 0 ? await getReplyMessage(message) : null;
             if (parent && parent.author.id === values.user.id) values.parentMessage = parent;
         } else if (subcommand !== 'recent') {
@@ -6242,14 +7739,17 @@ async function parsePrefixCommand(message, name, argText, PREFIX, fuzzy = false)
 }
 
 function isReadOnlyCommand(commandName, subcommand, values = {}) {
-    if (['ping', 'help', 'logchannels', 'security-audit'].includes(commandName)) return true;
+    if (['ping', 'help', 'logchannels', 'security-audit', 'avatar'].includes(commandName)) return true;
+    if (commandName === 'avatarconfig' || commandName === 'responses') return values.enabled === undefined || values.enabled === null;
+    if (commandName === 'nativeinfractions') return ['bans', 'kicks', 'mutes'].every(k => values[k] === undefined || values[k] === null);
+    if (commandName === 'scheduled') return subcommand === 'list';
     if (commandName === 'infraction') return ['view', 'user', 'moderator', 'recent'].includes(subcommand);
     if (commandName === 'rule' || commandName === 'alias') return subcommand === 'list';
     if (commandName === 'prefix') return !subcommand || subcommand === 'show';
     if (commandName === 'autopurge' || commandName === 'autocorrect' || commandName === 'requirerule' || commandName === 'messagelogs') return values.enabled === undefined || values.enabled === null;
     if (commandName === 'userdms') return values.enabled === undefined && values.action === undefined && values.show_moderator === undefined;
-    if (commandName === 'watchdog') return ['enabled', 'channels', 'seconds', 'mute', 'action'].every(k => values[k] === undefined);
-    if (commandName === 'honeypot') return !values.channel && !values.action && !values.off && values.invite === undefined;
+    if (commandName === 'watchdog') return ['enabled', 'channels', 'seconds', 'minchars', 'mute', 'action', 'pingmodrole'].every(k => values[k] === undefined);
+    if (commandName === 'honeypot') return !values.channel && !values.action && values.off === undefined && values.invite === undefined && !values.customize;
     if (commandName === 'modrole') return !values.role && !values.off;
     if (commandName === 'appeals') return subcommand === 'list';
     if (commandName === 'bancleanup') return values.enabled === undefined && !values.days;
@@ -6257,7 +7757,8 @@ function isReadOnlyCommand(commandName, subcommand, values = {}) {
     if (commandName === 'perms') return true;
     if (['whois', 'roles', 'modstats', 'serverinfo'].includes(commandName)) return true;
     if (commandName === 'note' || commandName === 'modmail' || commandName === 'lockdown') return ['list', 'settings', 'status', 'reply'].includes(subcommand);
-    if (commandName === 'joingate') return ['enabled', 'days', 'action', 'mute', 'noavatar', 'allow', 'unallow'].every(k => values[k] === undefined);
+    if (commandName === 'joingate') return ['enabled', 'days', 'action', 'mute', 'noavatar', 'quips', 'whitelist', 'blacklist', 'reason', 'unblacklist', 'unallow'].every(k => values[k] === undefined);
+    if (['warden', 'sentinel', 'vanguard', 'antiraid', 'antinuke'].includes(commandName)) return subcommand === 'status';
     return false;
 }
 
@@ -6305,6 +7806,7 @@ function createPrefixInteraction(message, commandName, subcommand, values) {
         deferred: false,
         parentMessage: values.parentMessage ?? null,
         options: {
+            getSubcommandGroup: () => values.__group ?? null,
             getSubcommand: () => subcommand,
             getUser: (n) => values[n] ?? null,
             getString: (n) => values[n] ?? null,
@@ -6335,20 +7837,131 @@ function createPrefixInteraction(message, commandName, subcommand, values) {
             const autoPurge = await getAutoPurge(message.guildId).catch(() => ({ commands: false }));
             if (autoPurge.result && (commandName === 'purge' || commandName === 'mark / purge range')) {
                 const reply = sent;
-                setTimeout(() => reply?.delete().catch(() => null), 5000).unref();
+                setTimeout(() => reply?.delete().catch(err => {
+                    if (err?.code !== 10008) console.error('autopurge result delete error:', commandName, message.channelId, err?.code ?? '', err?.message ?? err);
+                }), 5000).unref();
             }
             if (!autoPurge.commands) return;
-            await Promise.all([sent?.delete().catch(() => null), message.delete().catch(() => null)]);
+            const deletes = [];
+            if (sent) deletes.push(sent.delete().catch(err => {
+                if (err?.code !== 10008) console.error('autopurge reply delete error:', commandName, message.channelId, err?.code ?? '', err?.message ?? err);
+            }));
+            if (!this.sourceDeleted) deletes.push(message.delete().catch(err => {
+                if (err?.code !== 10008) console.error('autopurge command delete error:', commandName, message.channelId, err?.code ?? '', err?.message ?? err);
+            }));
+            await Promise.all(deletes);
         }
     };
 }
 
 async function getServerRules(guildId) {
-    if (process.env.MONGODB_URI) {
-        const guildConfig = await Guild.findOne({ guildId });
-        if (guildConfig && guildConfig.rules.length > 0) return guildConfig.rules;
+    if (!process.env.MONGODB_URI) return rules;
+    const guildConfig = await Guild.findOne({ guildId }).select('rules rulesConfigured').lean();
+    return effectiveRules(guildConfig, rules);
+}
+
+async function initializeServerRules(guildId) {
+    await Guild.updateOne({ guildId }, { $setOnInsert: { guildId } }, { upsert: true });
+    await Guild.updateOne({ guildId, rulesConfigured: { $ne: true }, 'rules.0': { $exists: false } }, { $set: { rules, rulesConfigured: true } });
+}
+
+async function appendServerRules(guildId, additions) {
+    await initializeServerRules(guildId);
+    const ids = additions.map(({ id }) => exactRuleId(id));
+    const result = await Guild.updateOne({ guildId, 'rules.id': { $nin: ids } }, {
+        $push: { rules: { $each: additions } }, $set: { rulesConfigured: true }
+    }, { runValidators: true });
+    return result.modifiedCount > 0;
+}
+
+const ruleChannelTasks = new Map();
+
+async function queueRuleChannelTask(guildId, run) {
+    const previous = ruleChannelTasks.get(guildId) ?? Promise.resolve();
+    const task = previous.then(run, run);
+    ruleChannelTasks.set(guildId, task);
+    try {
+        return await task;
+    } finally {
+        if (ruleChannelTasks.get(guildId) === task) ruleChannelTasks.delete(guildId);
     }
-    return rules;
+}
+
+async function loadRuleChannels(guildId) {
+    const key = `rules_posts:${guildId}`;
+    const { data, error } = await database.from('bot_state').select('value').eq('key', key).maybeSingle();
+    if (error) throw error;
+    const channels = data?.value ?? {};
+    const save = async () => {
+        const { error: saveError } = await database.from('bot_state').upsert({
+            key, value: channels, updated_at: new Date().toISOString()
+        }, { onConflict: 'key' });
+        if (saveError) throw saveError;
+    };
+    return { channels, save };
+}
+
+async function syncRuleChannels(guild) {
+    return queueRuleChannelTask(guild.id, async () => {
+        const { channels, save } = await loadRuleChannels(guild.id);
+        const channelIds = Object.keys(channels);
+        if (!channelIds.length) return '';
+        const groups = groupRulesForChannel(await getServerRules(guild.id));
+        const updated = [];
+        const failed = [];
+        for (const channelId of channelIds) {
+            try {
+                const channel = await guild.channels.fetch(channelId, { force: true }).catch(error => {
+                    if (error.code === 10003) return null;
+                    throw error;
+                });
+                if (!channel) {
+                    delete channels[channelId];
+                    await save();
+                    continue;
+                }
+                await publishRuleGroups(channel, groups, channels[channelId], save);
+                updated.push(`<#${channelId}>`);
+            } catch (error) {
+                console.error(`rule sync error (${guild.id}/${channelId}):`, error.message);
+                failed.push(`<#${channelId}>`);
+            }
+        }
+        const success = updated.length ? ` updated ${updated.join(', ')}.` : '';
+        const failure = failed.length ? ` could not update ${failed.join(', ')}.` : '';
+        return clip(success + failure, 1500);
+    }).catch(error => {
+        console.error(`rule sync error (${guild.id}):`, error.message);
+        return ' could not update the rules channel.';
+    });
+}
+
+async function setupRuleChannel(interaction) {
+    const { guild, guildId, options } = interaction;
+    const channel = options.getChannel('channel', true);
+    const reply = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel?.type)) return reply('pick a text channel.');
+    if (!channel.permissionsFor(interaction.member)?.has(PermissionFlagsBits.ViewChannel)) return reply('you cannot view that channel.');
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    return queueRuleChannelTask(guildId, async () => {
+        const serverRules = await getServerRules(guildId);
+        if (!serverRules.length) return interaction.editReply('no rules to post.');
+        const groups = groupRulesForChannel(serverRules);
+        const needed = ['ViewChannel', 'SendMessages', 'ReadMessageHistory', 'CreatePublicThreads', 'SendMessagesInThreads'];
+        if (groups.some(group => group.rules.some(rule => rulePost(rule, group.rules.length > 1).files?.length))) needed.push('AttachFiles');
+        const permissions = channel.permissionsFor(guild.members.me);
+        const missing = needed.filter(name => !permissions?.has(PermissionFlagsBits[name]));
+        if (missing.length) {
+            return interaction.editReply(`okite needs ${missing.map(name => name.replace(/([a-z])([A-Z])/g, '$1 $2')).join(', ')} in <#${channel.id}>.`);
+        }
+        const { channels, save } = await loadRuleChannels(guildId);
+        const board = channels[channel.id] ??= {};
+        const count = await publishRuleGroups(channel, groups, board, save);
+        return interaction.editReply({ content: `posted ${count} ${count === 1 ? 'rule' : 'rules'} in ${groups.length} ${groups.length === 1 ? 'thread' : 'threads'} in <#${channel.id}>.`, allowedMentions: { parse: [] } });
+    }).catch(error => {
+        console.error('rule setup error:', error.message);
+        return interaction.editReply('could not finish rules setup. run it again to continue.').catch(() => null);
+    });
 }
 
 async function handlePrefixMessage(message, relayPrefix) {
@@ -6386,7 +7999,20 @@ async function runPrefixMessage(message, relayPrefix) {
     const perms = message.member.permissions;
     const isMod = perms.has(PermissionFlagsBits.ManageMessages) || perms.has(PermissionFlagsBits.Administrator);
 
-    const hasAnyStaffPerm = isMod || perms.has(PermissionFlagsBits.ManageChannels) || perms.has(PermissionFlagsBits.BanMembers)
+    if (name === 'av' || name === 'avatar') {
+        const firstArg = argText.trim().toLowerCase();
+        if (ON_OFF[firstArg] && perms.has(PermissionFlagsBits.ManageChannels) || ON_OFF[firstArg] && perms.has(PermissionFlagsBits.Administrator)) {
+            return handleInteraction(createPrefixInteraction(message, 'avatarconfig', null, { enabled: ON_OFF[firstArg] === 'on' }));
+        }
+        const parsed = await parsePrefixCommand(message, 'avatar', argText, PREFIX);
+        if (parsed?.error) return reply(parsed.error);
+        if (parsed.commandName === 'avatarconfig') return;
+        const avCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(message.guildId).catch(() => null) : config;
+        if (!avCfg?.avatarCommandEnabled) return;
+        return handleInteraction(createPrefixInteraction(message, 'avatar', null, parsed.values));
+    }
+    const hasProxy = await canUseProxyMod(message.guild, message.member);
+    const hasAnyStaffPerm = isMod || hasProxy || perms.has(PermissionFlagsBits.ManageChannels) || perms.has(PermissionFlagsBits.BanMembers)
         || perms.has(PermissionFlagsBits.KickMembers) || perms.has(PermissionFlagsBits.ModerateMembers);
     if (!hasAnyStaffPerm) return;
     if (name === 'ping') return handleInteraction(createPrefixInteraction(message, 'ping', null, {}));
@@ -6424,7 +8050,7 @@ async function runPrefixMessage(message, relayPrefix) {
         argText = `void ${argText}${/^#?\d+$/.test(argText) ? ' no reason given' : ''}`.trim().replace(/^void #/, 'void ');
     }
     const lacking = missingCommandPerm(perms, command);
-    if (lacking) return reply(`missing permission: **${lacking}** for \`${PREFIX}${command}\`.`);
+    if (lacking && !((PROXY_MOD_COMMANDS.includes(command) || command === 'help') && hasProxy)) return reply(`missing permission: **${lacking}** for \`${PREFIX}${command}\`.`);
     message.__corrections = corrections;
     const noteFor = (fixes) => `corrected ${fixes.map(([from, to]) => `\`${from}\` → \`${to}\``).join(', ')}`;
     if (corrections.length) message.__correctionNote = noteFor(corrections);
@@ -6438,48 +8064,68 @@ async function runPrefixMessage(message, relayPrefix) {
     }
 
     if (command === 'help') {
-        if (!isMod) return;
+        if (!isMod && !hasProxy) return;
         return message.reply({ ...renderHelp(PREFIX, rest[0], aliases), allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
     }
 
     if (command === 'cite') {
         if (!isMod) return;
-        if (!message.reference?.messageId) return reply(`reply to the message you want to cite: \`${PREFIX}cite <rule id>\` or \`${PREFIX}cite custom <reason>\``);
+        if (!message.reference?.messageId) return reply(`reply to the message you want to cite: \`${PREFIX}cite <rule id>\` or \`${PREFIX}cite custom --reason <text>\``);
 
         const target = await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
         if (!target) return reply('couldn\'t find the message you replied to.');
         if (target.author.bot) return reply('can\'t cite a bot\'s message.');
 
-        const mnCite = argText.match(/(^|\s)--(?:mn|modnote)(?:\s+([\s\S]*))?$/i);
-        const modNoteCite = mnCite ? (mnCite[2] || '').trim() || null : null;
-        if (mnCite) {
-            argText = argText.slice(0, mnCite.index).trim();
-            rest = argText ? argText.split(/\s+/) : [];
-        }
+        const citation = moderationText(argText, true);
+        if (citation.error) return reply(citation.error);
+        argText = citation.text;
+        rest = argText.split(/\s+/);
         const silentCite = /(^|\s)(--silent|-s)(?=\s|$)/i.test(argText);
         if (silentCite) {
             argText = argText.replace(/(^|\s)(--silent|-s)(?=\s|$)/gi, '$1').trim();
             rest = argText ? argText.split(/\s+/) : [];
         }
-        const extracted = extractRuleFlag(argText);
-        if (extracted.error) return reply(extracted.error);
-        const first = extracted.rule ?? rest[0];
-        if (!first) return reply(`syntax: \`${PREFIX}cite <rule id>\` or \`${PREFIX}cite custom <reason>\``);
-
+        const hasFlag = /^(?:--has|-h)(?:\s+([\s\S]+))?$/i.exec(argText.trim());
         let text, ruleId;
-        if (first.toLowerCase() === 'custom') {
-            text = extracted.rule ? extracted.text : restAfter(argText, 1);
-            ruleId = 'custom';
-            if (!text) return reply(`syntax: \`${PREFIX}cite custom <reason>\``);
+        if (hasFlag) {
+            const query = (hasFlag[1] || '').trim().replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+            if (!query) return reply(`syntax: \`${PREFIX}cite --has|-h <word or phrase>\``);
+            const matched = resolveRuleMatch(await getServerRules(message.guildId), `has:${query}`);
+            if (matched.error) return reply(matched.error);
+            text = matched.rule.text || matched.rule.desc;
+            ruleId = matched.rule.id;
         } else {
-            const { rule } = matchRule(await getServerRules(message.guildId), first);
-            if (!rule) return reply(`rule \`${plainText(clip(first, 80))}\` not found. try \`/rule list\`.`);
-            text = rule.text || rule.desc;
-            ruleId = rule.id;
+            const extracted = extractRuleFlag(argText);
+            if (extracted.error) return reply(extracted.error);
+            let first = extracted.rule;
+            if (!first) {
+                if (/^has:(["'])/i.test(argText)) {
+                    const q = argText[4];
+                    const close = argText.indexOf(q, 5);
+                    if (close === -1) return reply('unclosed quote in `has:` value.');
+                    first = `has:${argText.slice(5, close)}`;
+                } else {
+                    first = rest[0];
+                }
+            }
+            if (!first) return reply(`syntax: \`${PREFIX}cite <rule id | has:keyword | --has <phrase>>\` or \`${PREFIX}cite custom --reason <text>\``);
+            if (first.toLowerCase() === 'custom') {
+                text = citation.reason || (extracted.rule ? extracted.text : restAfter(argText, 1));
+                ruleId = 'custom';
+                if (!text) return reply(`syntax: \`${PREFIX}cite custom --reason <text>\``);
+            } else {
+                const matched = resolveRuleMatch(await getServerRules(message.guildId), first);
+                if (matched.error) return reply(matched.error);
+                if (!matched.rule) return reply(`rule \`${plainText(clip(first, 80))}\` not found. try \`/rule list\`.`);
+                text = matched.rule.text || matched.rule.desc;
+                ruleId = matched.rule.id;
+            }
         }
 
         const interaction = createPrefixInteraction(message, 'lookup', null, {});
-        await handleModerationAction(interaction, 'lookup', target.author.id, target.id, text, ruleId, { silent: silentCite, modNote: modNoteCite });
+        await handleModerationAction(interaction, 'lookup', target.author.id, target.id, text, ruleId, {
+            silent: silentCite, modNote: citation.modNote, citationReason: ruleId === 'custom' ? null : citation.reason
+        });
         message.delete().catch(() => null);
         await interaction.cleanup();
         return;
@@ -6488,26 +8134,26 @@ async function runPrefixMessage(message, relayPrefix) {
     if (command === 'purge') {
         if (!isMod) return;
 
-        const keywordFlag = /(?:^|\s)--(?:has|keyword)(?=\s|$)/i.exec(argText);
-        if (keywordFlag) {
-            const [countText, ...flags] = argText.slice(0, keywordFlag.index).trim().split(/\s+/);
-            const exact = flags.length === 1 && flags[0].toLowerCase() === '--exact';
-            const keyword = argText.slice(keywordFlag.index + keywordFlag[0].length).trim();
-            const count = Number(countText);
-            if ((flags.length && !exact) || !/^\d+$/.test(countText) || count < 1 || count > 1000 || !keyword || keyword.length > 200) {
-                return reply(`syntax: \`${PREFIX}purge <count> [--exact] --has <word or phrase>\` (count 1–1000, keyword 1–200 characters)`);
-            }
-            const interaction = createPrefixInteraction(message, 'purge', null, {});
-            await runCountPurge(interaction, { count, keyword, exact, beforeId: message.id });
-            return interaction.cleanup();
-        }
+        const replyId = message.reference?.messageId && (!message.reference.channelId || message.reference.channelId === message.channelId)
+            ? message.reference.messageId : null;
 
-        if (rest.some(token => token.toLowerCase() === '--exact')) return reply('exact matching requires --has or --keyword.');
-        const count = Number.parseInt(rest[0], 10);
-        if (Number.isInteger(count)) {
-            if (count < 1 || count > 1000) return reply('pick a count between 1 and 1000.');
+        if (argText) {
+            const args = scopedPurge.purgeArgs(argText);
+            if (args.error) return reply(args.error);
+            const hasUsers = Boolean(args.targets || args.users);
+            const isReplyRange = Boolean(replyId && !args.count && !args.channels && !args.category && !args.since && !args.same && !args.links);
+            const isScopedUsers = Boolean(hasUsers && (args.channels || args.category));
+            if (!isReplyRange && !isScopedUsers && !args.count && !args.has && !args.since && !args.same && !args.links) {
+                return reply('reply to a message, or specify a count, `--has` or `--since`.');
+            }
             const filterUsers = [];
-            let tail = restAfter(argText, 1);
+            if (args.same || args.links) {
+                const parent = await getReplyMessage(message);
+                args.replyFilter = scopedPurge.replyFilter(parent, args.links);
+                if (args.replyFilter.error) return reply(args.replyFilter.error);
+                filterUsers.push(parent.author);
+            }
+            let tail = [args.targets, args.users].filter(Boolean).join(' ');
             while (tail) {
                 if (filterUsers.length >= 10) return reply('pick up to 10 users.');
                 const target = readTarget(tail);
@@ -6521,45 +8167,71 @@ async function runPrefixMessage(message, relayPrefix) {
             }
 
             const interaction = createPrefixInteraction(message, 'purge', null, {});
-            await runCountPurge(interaction, { count, users: filterUsers, beforeId: message.id, extraMessages: [message] });
+            if (isReplyRange) {
+                await runRangePurge(interaction, { startId: replyId, endId: message.id, users: filterUsers, has: args.has ?? null, exact: Boolean(args.exact) });
+            } else {
+                await runFilteredPurge(interaction, { ...args, users: filterUsers });
+            }
             return interaction.cleanup();
         }
 
-        if (!message.reference?.messageId) {
+        if (!replyId) {
             return reply(`\`${PREFIX}purge <count> [user ...]\` deletes the latest messages, or reply to the first message you want gone with \`${PREFIX}purge\` to delete from it through your command.`);
         }
-        markedpurgestarts.set(message.author.id, { channelId: message.channelId, messageId: message.reference.messageId });
-        const interaction = createPrefixInteraction(message, 'mark / purge range', null, {});
-        interaction.isChatInputCommand = () => false;
-        interaction.isMessageContextMenuCommand = () => true;
-        interaction.targetMessage = message;
-        await handleInteraction(interaction);
+        const interaction = createPrefixInteraction(message, 'purge', null, {});
+        await runRangePurge(interaction, { startId: replyId, endId: message.id });
         return interaction.cleanup();
     }
 
     if (command === 'massban') {
         const targets = [];
-        let tail = argText;
-        while (tail) {
-            const target = readTarget(tail);
-            if (target.error) return reply(target.error);
-            const direct = directUser.test(target.name);
-            if (!direct && !target.quoted && (target.name.startsWith('-') || parseDuration(target.name) || (targets.length >= 2 && !/(?:^|\s)--reason(?:\s|$)/i.test(tail)))) break;
-            if (targets.length >= MASSBAN_MAX) return reply(`up to ${MASSBAN_MAX} users at a time.`);
-            const chosen = direct ? { user: await resolvePrefixUser(target.name) } : await pickPrefixMember(message, command, target);
-            if (!chosen) return;
-            const u = chosen.user;
-            if (!u) return reply('user not found. quote multi-word names.');
-            tail = target.tail;
-            if (!targets.some(t => t.id === u.id)) targets.push(u);
+        const expanded = expandModerationOptions(argText);
+        const hasReason = /(?:^|\s)--reason(?:\s|$)/i.test(expanded);
+        let userText = '';
+        let tail = expanded;
+        const uMatch = /(?:^|\s)(--users?)(?=\s|$)/i.exec(expanded);
+        if (uMatch) {
+            const start = uMatch.index + uMatch[0].length;
+            const nextFlag = /\s+(?:--(?:reason|duration|duraiton|mn|modnote|silent|rule|r|urgent|quiet)|-[sU])(?=\s|$)/i.exec(expanded.slice(start));
+            const end = nextFlag ? start + nextFlag.index : expanded.length;
+            userText = expanded.slice(start, end).trim();
+            tail = [expanded.slice(0, uMatch.index).trim(), expanded.slice(end).trim()].filter(Boolean).join(' ');
+            if (!userText) return reply(`syntax: \`${PREFIX}massban --users|-u <user ...>\``);
+            let uTail = userText;
+            while (uTail) {
+                const target = readTarget(uTail);
+                if (target.error) return reply(target.error);
+                if (targets.length >= MASSBAN_MAX) return reply(`up to ${MASSBAN_MAX} users at a time.`);
+                const direct = directUser.test(target.name);
+                const chosen = direct ? { user: await resolvePrefixUser(target.name) } : await pickPrefixMember(message, command, target);
+                if (!chosen) return;
+                const u = chosen.user;
+                if (!u) return reply(`user \`${target.name}\` not found. quote multi-word names.`);
+                uTail = target.tail;
+                if (!targets.some(t => t.id === u.id)) targets.push(u);
+            }
+        } else {
+            while (tail) {
+                const target = readTarget(tail);
+                if (target.error) return reply(target.error);
+                const direct = directUser.test(target.name);
+                if (!direct && !target.quoted && (target.name.startsWith('-') || parseDuration(target.name) || (targets.length >= 2 && (/^r?\d+(?:[._]\d+)*$/i.test(target.name) || !hasReason)))) break;
+                if (targets.length >= MASSBAN_MAX) return reply(`up to ${MASSBAN_MAX} users at a time.`);
+                const chosen = direct ? { user: await resolvePrefixUser(target.name) } : await pickPrefixMember(message, command, target);
+                if (!chosen) return;
+                const u = chosen.user;
+                if (!u) return reply('user not found. quote multi-word names.');
+                tail = target.tail;
+                if (!targets.some(t => t.id === u.id)) targets.push(u);
+            }
         }
-        if (targets.length < 2) return reply(`syntax: \`${PREFIX}massban <user> <user> ... [duration] [--urgent] [--silent] [--rule <id>] [reason] [--mn <note>]\` (2 to ${MASSBAN_MAX} users, quote names after the second user)`);
+        if (targets.length < 2) return reply(`syntax: \`${PREFIX}massban <user ... | --users|-u <user ...>> [duration | --duration <time>] [--urgent|-U] [--silent] [--rule <id>] [--reason <text>] [-mn <note>]\` (2 to ${MASSBAN_MAX} users, quote names after the second user)`);
         const parsedBan = await parsePrefixCommand(message, 'ban', `${targets[0].id} ${tail}`.trim(), PREFIX, settings.correct);
         if (!parsedBan || parsedBan.error) return reply(parsedBan?.error ?? 'invalid syntax.');
         const { values } = parsedBan;
         const names = targets.map(t => `**${plainText(t.username)}**`).join(', ');
         const prompt = await message.reply({
-            content: `ban ${targets.length} users${values.duration ? ` for ${parseDuration(values.duration).label}` : ''}${values.urgent ? ' (urgent)' : ''}? ${names}`,
+            content: `ban ${targets.length} users${values.duration ? ` for ${parseDuration(values.duration).label}` : ''}${values.urgent ? ' (urgent)' : ''}? ${names} (Y/N)`,
             components: [new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId(`suggest_pick:${message.id}:0`).setLabel(`Ban ${targets.length}`).setStyle(ButtonStyle.Danger),
                 new ButtonBuilder().setCustomId(`suggest_no:${message.id}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary)
@@ -6567,15 +8239,15 @@ async function runPrefixMessage(message, relayPrefix) {
             allowedMentions: { parse: [], repliedUser: false }
         }).catch(() => null);
         if (!prompt) return;
-        const pressed = await prompt.awaitMessageComponent({ filter: i => {
-            if (i.user.id === message.author.id) return true;
-            i.reply({ content: 'only the invoking moderator can respond.', ephemeral: true }).catch(() => null);
-            return false;
-        }, time: 60_000 }).catch(() => null);
-        if (!pressed || !pressed.customId.startsWith('suggest_pick')) {
-            return (pressed ? pressed.update({ content: 'no action executed.', components: [] }) : prompt.edit({ content: 'no action executed.', components: [] })).catch(() => null);
+        const decision = await scopedPurge.confirm({ channelId: message.channelId, channel: message.channel, user: message.author }, prompt, `suggest_pick:${message.id}:0`, 60_000);
+        const finish = content => (decision?.component
+            ? decision.component.update({ content, components: [] })
+            : prompt.edit({ content, components: [] })).catch(() => null);
+        if (!decision?.yes) {
+            if (decision?.busy) return finish('another confirmation is pending in this channel.');
+            return finish(decision ? 'no action executed.' : 'confirmation timed out.');
         }
-        await pressed.update({ content: `banning ${targets.length} users…`, components: [] }).catch(() => null);
+        await finish(`banning ${targets.length} users…`);
         const lines = [];
         for (const target of targets) {
             const sub = createPrefixInteraction(message, 'ban', null, { ...values, user: target });
@@ -6607,7 +8279,7 @@ async function runPrefixMessage(message, relayPrefix) {
         if (!chosen) return;
         if (chosen.missing) {
             const typed = clip(chosen.missing, 32);
-            const usage = `\`${PREFIX}${command} <id>${['ban', 'unban'].includes(command) ? ' [reason]' : ''}\``;
+            const usage = `\`${PREFIX}${command} <id>${['ban', 'unban'].includes(command) ? ' [--reason <text>]' : ''}\``;
             const gone = await findDepartedUsers(message.guild, typed).catch(() => []);
             if (!gone.length) return reply(`no member named \`${typed}\`. if they left the server, use their user ID instead: ${usage}.`);
             const lines = gone.map(u => `\`-\` @${plainText(u.name ?? 'unknown')} \`${u.id}\` / ${u.left ? 'left' : 'last seen'} <t:${unix(u.at)}:R>`);
@@ -6698,14 +8370,14 @@ function describeAuditEntry(entry) {
 
 const logOffline = (guild, payload) => sendLog(guild, { ...payload, title: `${payload.title} (while offline)` });
 
-async function recordOfflineBan(guild, entry) {
+async function recordOfflineBan(guild, entry, banLog) {
     if (!database || !entry.target?.id) return false;
     const around = 5 * 60 * 1000;
     const { data } = await database.from('infractions').select('id, created_at').eq('guild_id', guild.id).eq('target_user_id', entry.target.id).eq('action_type', 'ban').limit(20);
     if ((data || []).some(r => Math.abs(new Date(r.created_at).getTime() - entry.createdTimestamp) < around)) return false;
     const moderatorId = entry.executor?.id || client.user.id;
     const infraction = await createInfraction({ guild_id: guild.id, target_user_id: entry.target.id, moderator_id: moderatorId, rule_id: null, rule_text_snapshot: entry.reason || 'banned (no reason given)', action_type: 'ban' });
-    if (infraction) runBanSnapshot({ guild, target: entry.target, infraction, moderatorId, deleteAfter: false }).catch(err => console.error('offline ban snapshot error:', err));
+    if (infraction) runBanSnapshot({ guild, target: entry.target, infraction, banLog, moderatorId, deleteAfter: false }).catch(err => console.error('offline ban snapshot error:', err));
     return !!infraction;
 }
 
@@ -6837,9 +8509,9 @@ async function catchUpGuild(guild, since, now) {
         if (entry.executor?.id === client.user.id) continue;
         const desc = describeAuditEntry(entry);
         if (!desc) continue;
-        await logOffline(guild, desc);
+        const logged = await logOffline(guild, desc);
         summary.auditLogged++;
-        if (desc.ban && await recordOfflineBan(guild, entry)) summary.offlineBans++;
+        if (desc.ban && await recordOfflineBan(guild, entry, logged)) summary.offlineBans++;
     }
 
     const prev = await loadSnapshot(guild.id).catch(() => null);
@@ -6912,10 +8584,69 @@ const safe = (fn) => async (...args) => {
     try { await fn(...args); } catch (err) { console.error('event log error:', err); }
 };
 
+function extractBlackboxText(message) {
+    const parts = [];
+    if (message?.content) parts.push(message.content);
+    for (const e of message?.embeds ?? []) {
+        const line = [e.title, e.description].filter(Boolean).join(': ');
+        if (line) parts.push(line);
+    }
+    const walk = (nodes) => {
+        for (const n of nodes ?? []) {
+            if (!n) continue;
+            if (typeof n.content === 'string' && n.content.trim()) parts.push(n.content.trim());
+            if (Array.isArray(n.components)) walk(n.components);
+        }
+    };
+    walk(message?.components);
+    return parts.join('\n').trim();
+}
+
+async function isNonBlackboxLogChannel(guildId, channelId) {
+    if (!guildId || !channelId) return false;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guildId) : config;
+    const bbId = cfg?.blackboxChannelId || config.blackboxChannelId || null;
+    if (bbId && channelId === bbId) return false;
+    const otherKeys = Object.values(LOG_KINDS).filter(k => k !== 'blackboxChannelId');
+    return isProtectedChannel(channelId, cfg, otherKeys);
+}
+
 client.on(Events.MessageDelete, safe(async (message) => {
     if (!message.guild) return;
     const forget = () => forgetCachedMessages(message.guildId, [message.id]);
     if (suppressedDeletes.delete(message.id)) return forget();
+    const inLogChannel = await isNonBlackboxLogChannel(message.guildId, message.channelId);
+    if (inLogChannel) {
+        const bbChannel = await getLogChannel(message.guild, 'blackbox').catch(() => null);
+        if (bbChannel) {
+            const stored = (!message.author || message.partial || message.content == null) ? (await lookupLogHistory(message.guildId, [message.id])).get(message.id) : null;
+            const author = message.author ?? logAuthor(stored);
+            const deleter = author ? await findMessageDeleter(message.guild, author.id, message.channelId) : { kind: 'no-author' };
+            const deletedBy = deleter.kind === 'mod' ? who(deleter.executor)
+                : deleter.kind === 'unmatched' ? 'likely author / no audit entry'
+                : deleter.kind === 'no-author' ? 'unknown / not cached'
+                : 'unknown / audit log unreadable';
+            const text = extractBlackboxText(message) || stored?.content || '';
+            const live = messageFiles(message);
+            const files = live?.size ? Array.from(live.values()).map(describeAttachmentLink).join('\n') : (stored?.attachments || []).map(a => describeFile(a.name, a.type, a.size)).join('\n');
+            await sendLog(message.guild, {
+                title: 'log message deleted',
+                kind: 'blackbox',
+                color: COLORS.deepred,
+                fields: [
+                    { name: 'author', value: author ? cardUser(author.username === 'name unavailable' ? null : author, author.id) : 'Unknown', inline: true },
+                    { name: 'channel', value: `<#${message.channelId}>`, inline: true },
+                    { name: 'deleted by', value: author ? deletedBy : null, inline: true },
+                    { name: 'sent at', value: message.createdAt ? message.createdAt.toISOString() : (stored?.created_at ?? ''), inline: true },
+                    { name: 'content', value: text ? clip(text, 2800) : '-# No saved copy of the deleted log message.', section: true, code: !!text },
+                    { name: 'attachments', value: files, section: true },
+                    { name: 'message id', value: message.id, inline: true }
+                ]
+            }).catch(() => null);
+        }
+        return forget();
+    }
+    if (isAdminOnlyChannel(message.channel ?? message.guild.channels.cache.get(message.channelId))) return forget();
     if (message.author?.bot) return forget();
     if (message.author && urgentActive(message.guildId, message.author.id)) return forget();
     if (!(await messageLogsOn(message.guildId))) return;
@@ -6934,25 +8665,27 @@ client.on(Events.MessageDelete, safe(async (message) => {
 
     const deleter = author ? await findMessageDeleter(message.guild, author.id, message.channelId) : { kind: 'no-author' };
     const deletedBy = deleter.kind === 'mod' ? who(deleter.executor)
-        : deleter.kind === 'unmatched' ? 'unknown / no matching audit entry'
+        : deleter.kind === 'unmatched' ? 'likely author / no audit entry'
         : deleter.kind === 'no-author' ? 'unknown / not cached'
         : 'unknown / audit log unreadable';
+    const authorLabel = author ? cardUser(author.username === 'name unavailable' ? null : author, author.id) : 'Unknown';
     await sendLog(message.guild, {
         title: 'message deleted',
+        deletion: true,
         kind: 'messages',
         uploads: pictures.uploads,
         media: pictures.remote,
         color: COLORS.danger,
         fields: [
-            { name: 'author', value: author ? who(author) : 'unknown (not cached)', inline: true },
+            { name: 'author', value: authorLabel, inline: true },
             { name: 'channel', value: `<#${message.channelId}>`, inline: true },
-            { name: 'deleted by', value: deletedBy, inline: true },
-            { name: 'content', value: clip(content, 2800) || (content == null ? '*(not cached)*' : '*(no text)*'), code: !!content, paint: paintRed },
-            linksField(content),
-            { name: 'attachments', value: files },
-            { name: 'forwarded from', value: source },
-            { name: 'message id', value: message.id, inline: true },
             { name: 'sent at', value: message.createdAt ? message.createdAt.toISOString() : (stored?.created_at ?? ''), inline: true },
+            { name: 'deleted by', value: author ? deletedBy : null, inline: true },
+            { name: 'content', value: content == null ? '-# No saved copy of the message text.' : clip(content, 2800) || '*(no text)*', section: true, code: !!content, paint: paintRed },
+            linksField(content),
+            { name: 'attachments', value: files, section: true },
+            { name: 'forwarded from', value: source, section: true },
+            { name: 'message id', value: message.id, inline: true },
             { name: 'jump', value: `https://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}` }
         ]
     });
@@ -6963,6 +8696,34 @@ client.on(Events.MessageBulkDelete, safe(async (messages, channel) => {
     const allIds = [...messages.values()].map(m => m.id);
     const unsuppressed = messages.filter(m => !suppressedDeletes.delete(m.id) && !(m.author && urgentActive(channel.guild.id, m.author.id)));
     if (unsuppressed.size === 0) return forgetCachedMessages(channel.guild.id, allIds);
+    const inLogChannel = await isNonBlackboxLogChannel(channel.guild.id, channel.id);
+    if (inLogChannel) {
+        const bbChannel = await getLogChannel(channel.guild, 'blackbox').catch(() => null);
+        if (bbChannel) {
+            const uncached = [...unsuppressed.values()].filter(m => !m.author || m.content == null).map(m => m.id);
+            const stored = uncached.length ? await lookupLogHistory(channel.guild.id, uncached) : new Map();
+            const lines = [...unsuppressed.values()]
+                .sort((a, b) => (a.createdTimestamp ?? Number.MAX_SAFE_INTEGER) - (b.createdTimestamp ?? Number.MAX_SAFE_INTEGER))
+                .map(m => {
+                    const r = stored.get(m.id);
+                    const time = m.createdAt?.toISOString() ?? r?.created_at ?? '?';
+                    const text = extractBlackboxText(m) || r?.content || '(not cached)';
+                    return `[${time}] ${m.author?.username ?? r?.author_name ?? 'unknown'} (${m.author?.id ?? r?.author_id ?? '?'}): ${text}`;
+                });
+            await sendLog(channel.guild, {
+                title: 'log bulk delete',
+                kind: 'blackbox',
+                color: COLORS.deepred,
+                fields: [
+                    { name: 'channel', value: `<#${channel.id}>`, inline: true },
+                    { name: 'count', value: String(unsuppressed.size), inline: true }
+                ],
+                file: { name: `blackbox-bulk-${channel.id}-${Date.now()}.txt`, content: lines.join('\n') }
+            }).catch(() => null);
+        }
+        return forgetCachedMessages(channel.guild.id, allIds);
+    }
+    if (isAdminOnlyChannel(channel)) return forgetCachedMessages(channel.guild.id, allIds);
     if (!(await messageLogsOn(channel.guild.id))) return;
 
     const uncached = [...unsuppressed.values()].filter(m => !m.author || m.content == null).map(m => m.id);
@@ -6989,12 +8750,26 @@ client.on(Events.MessageBulkDelete, safe(async (messages, channel) => {
 
 client.on(Events.MessageUpdate, safe(async (oldMessage, newMessage) => {
     if (!newMessage.guild || newMessage.author?.bot) return;
-    if (oldMessage.content === newMessage.content) return;
+    if (await isNonBlackboxLogChannel(newMessage.guildId, newMessage.channelId)) return;
+    if (isAdminOnlyChannel(newMessage.channel ?? newMessage.guild.channels.cache.get(newMessage.channelId))) return;
+    const contentChanged = oldMessage.content !== newMessage.content;
+    const filesChanged = (oldMessage.attachments?.size ?? 0) !== (newMessage.attachments?.size ?? 0);
+    if (!contentChanged && !filesChanged) return;
+    if (!newMessage.editedTimestamp) return;
+    if (newMessage.author?.id && Date.now() - newMessage.editedTimestamp <= 60_000) {
+        const editMember = newMessage.member ?? newMessage.guild.members.cache.get(newMessage.author.id) ?? await newMessage.guild.members.fetch(newMessage.author.id).catch(() => null);
+        if (!isStaff(editMember)) {
+            await checkCompromised(newMessage).catch(err => console.error('watchdog error:', err.message));
+        }
+    }
+    if (!contentChanged) return;
     if (!(await messageLogsOn(newMessage.guildId))) return;
 
     const stored = (oldMessage.content == null || !newMessage.author) ? (await lookupLogHistory(newMessage.guildId, [newMessage.id])).get(newMessage.id) : null;
     const author = newMessage.author ?? logAuthor(stored);
     const before = oldMessage.content ?? stored?.content;
+    if (before != null && before === newMessage.content) return;
+    if (before == null && Date.now() - newMessage.editedTimestamp > 60_000) return;
     if (!newMessage.partial) cacheMessage(newMessage);
 
     await sendLog(newMessage.guild, {
@@ -7020,43 +8795,195 @@ client.on(Events.GuildDelete, safe(async (guild) => {
 client.on(Events.GuildCreate, safe(async (guild) => {
     client.rest.put(Routes.applicationGuildCommands(client.user.id, guild.id), { body: [guildModmail()] }).catch(err => console.error('guild command registration error:', err.message));
     if (database) await clearGuildRemoved(guild.id);
+    inviteTracker.warmGuild(guild).catch(() => null);
 }));
+
+function inviteButtons(code, { revocable = true } = {}) {
+    if (!code) return [];
+    const list = [new ButtonBuilder().setCustomId(`invget:${code}`).setLabel('Get Invite').setStyle(ButtonStyle.Secondary)];
+    if (revocable) list.push(new ButtonBuilder().setCustomId(`invrev:${code}`).setLabel('Revoke Invite Link').setStyle(ButtonStyle.Danger));
+    return list;
+}
+
+client.on(Events.InviteCreate, safe(async (invite) => {
+    if (!invite.guild) return;
+    const info = inviteTracker.onCreate(invite);
+    const expires = info.expiresAt ? `<t:${Math.floor(Date.parse(info.expiresAt) / 1000)}:R>` : 'never';
+    await sendLog(invite.guild, {
+        title: 'invite created',
+        kind: 'invites',
+        color: COLORS.good,
+        icon: invite.inviter?.displayAvatarURL?.({ size: 256 }),
+        buttons: inviteButtons(info.code),
+        fields: [
+            { name: 'code', value: `\`${info.code}\``, inline: true },
+            { name: 'creator', value: invite.inviter ? who(invite.inviter) : (info.inviterId ? `<@${info.inviterId}> (\`${info.inviterId}\`)` : 'unknown'), inline: true },
+            { name: 'channel', value: info.channelId ? `<#${info.channelId}>` : '', inline: true },
+            { name: 'max uses', value: info.maxUses ? String(info.maxUses) : 'unlimited', inline: true },
+            { name: 'expires', value: expires, inline: true }
+        ]
+    });
+}));
+
+async function findInviteRevoker(guild, code) {
+    try {
+        const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.InviteDelete, limit: 10 });
+        const entry = logs.entries.find(e => e.changes?.some(c => c.key === 'code' && (c.old === code || c.new === code)) && Date.now() - e.createdTimestamp < 15000);
+        return entry?.executor ?? null;
+    } catch {
+        return null;
+    }
+}
+
+client.on(Events.InviteDelete, safe(async (invite) => {
+    if (!invite.guild) return;
+    const info = inviteTracker.onDelete(invite);
+    const timeExpired = Boolean(info.expiresAt && Date.now() >= Date.parse(info.expiresAt) - 5000);
+    const maxExpired = Boolean(info.maxUses > 0 && info.uses >= info.maxUses - 1);
+    const revoker = await findInviteRevoker(invite.guild, info.code);
+    const expired = !revoker && (timeExpired || maxExpired);
+    await sendLog(invite.guild, {
+        title: expired ? 'invite expired' : 'invite revoked',
+        kind: 'invites',
+        color: COLORS.muted,
+        buttons: inviteButtons(info.code, { revocable: false }),
+        fields: [
+            { name: 'code', value: `\`${info.code}\``, inline: true },
+            { name: 'creator', value: info.inviterId ? inviteTracker.formatInviter({ source: 'invite', inviter_id: info.inviterId, inviter_name: info.inviterName }) : 'unknown', inline: true },
+            { name: 'channel', value: info.channelId ? `<#${info.channelId}>` : '', inline: true },
+            { name: 'uses', value: String(info.uses ?? 0), inline: true },
+            ...(revoker ? [{ name: 'revoked by', value: who(revoker), inline: true }] : [])
+        ]
+    });
+}));
+
+async function sendInviteLine(guild, channelId, content) {
+    const channel = channelId ? guild.channels.cache.get(channelId) : null;
+    if (!channel?.isTextBased?.() || typeof channel.send !== 'function') return;
+    const container = new ContainerBuilder().addTextDisplayComponents(textBlock(content));
+    await channel.send({ components: [container], flags: V2_FLAG, allowedMentions: { parse: [] } }).catch(err => console.error('invite log error:', err.message));
+}
+
+function shortInviter(guild, row) {
+    const id = row?.inviter_id ?? row?.inviterId;
+    const rawName = row?.inviter_name ?? row?.inviterName;
+    if (id && guild.members.cache.has(id)) return `<@${id}>`;
+    if (id && rawName) return `${plainText(rawName)} / \`${id}\``;
+    if (id) return `\`${id}\``;
+    return 'unknown';
+}
 
 client.on(Events.GuildMemberAdd, safe(async (member) => {
     warmAvatars(member.user, member);
     reapplyMutes(member).catch(err => console.error('mute reapply error:', err.message));
-    checkJoinGate(member).catch(err => console.error('join gate error:', err.message));
-    const ageDays = Math.floor((Date.now() - member.user.createdTimestamp) / 86400000);
+    const inviteInfo = await inviteTracker.resolveJoin(member.guild, member).catch(() => null);
+    const inviterLabel = inviteInfo ? inviteTracker.formatInviter(inviteInfo) : 'unknown';
+    const inviteField = inviteInfo?.code
+        ? (inviteInfo.source === 'vanity' ? `discord.gg/${inviteInfo.code}` : `\`${inviteInfo.code}\`${inviteInfo.stats ? ` (${inviteInfo.stats.net} net)` : ''}`)
+        : '';
+    const invBtns = inviteButtons(inviteInfo?.code, { revocable: inviteInfo?.source !== 'vanity' });
     await sendLog(member.guild, {
         title: 'member joined',
         kind: 'members',
         color: COLORS.good,
+        buttons: invBtns,
         fields: [
             { name: 'user', value: who(member.user), inline: true },
-            { name: 'account created', value: `${member.user.createdAt.toISOString()} (${ageDays}d old)`, inline: true },
-            { name: 'member count', value: String(member.guild.memberCount), inline: true }
+            { name: 'account created', value: member.user.createdAt.toISOString(), inline: true },
+            { name: 'member count', value: String(member.guild.memberCount), inline: true },
+            { name: 'invited by', value: inviterLabel, inline: true },
+            { name: 'invite', value: inviteField, inline: true }
         ]
     });
+    const guildCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(member.guild.id).catch(() => null) : null;
+    if (guildCfg?.inviteLogChannelId && guildCfg.inviteLogChannelId !== logDestination('members', guildCfg).id) {
+        const line = inviteInfo?.source === 'invite'
+            ? `<@${member.id}> (\`${member.id}\`) joined via \`${inviteInfo.code}\` (by ${shortInviter(member.guild, inviteInfo)}${inviteInfo.stats ? `, ${inviteInfo.stats.net} net` : ''})`
+            : inviteInfo?.source === 'vanity'
+                ? `<@${member.id}> (\`${member.id}\`) joined via vanity (\`${inviteInfo.code}\`)`
+                : `<@${member.id}> (\`${member.id}\`) joined (unknown invite)`;
+        await sendInviteLine(member.guild, guildCfg.inviteLogChannelId, eventTitle('member_join', line));
+    }
+    const isBlocked = Boolean(guildCfg?.joinGateBlocked?.includes(member.id));
+    checkJoinGate(member).catch(err => console.error('join gate error:', err.message));
+    if (!isBlocked && guildCfg?.autoRoleEnabled && !member.pending) {
+        applyAutoRoles(member, guildCfg).catch(err => console.error('autorole error:', err.message));
+    }
+    if (!isBlocked && guildCfg?.welcomeEnabled && !member.user.bot) {
+        sendWelcomeCard(member, guildCfg, inviteInfo).catch(err => console.error('welcome error:', err.message));
+    }
+    if (!isBlocked && guildCfg?.antiRaidEnabled) {
+        triggerAntiRaid(member.guild, guildCfg).catch(err => console.error('anti-raid error:', err.message));
+    }
+    if (member.user.bot && guildCfg?.vanguardIntegrityEnabled && guildCfg.vanguardWatchBots !== false) {
+        handleBotAdded(member, guildCfg).catch(err => console.error('vanguard bot guard error:', err.message));
+    } else if (!isBlocked && !member.user.bot && guildCfg?.wardenVelocityEnabled) {
+        const hit = velocityTracker.recordJoin(member.guild.id, member.id, {
+            enabled: true,
+            joins: guildCfg.wardenVelocityJoins ?? DEFAULT_VELOCITY.joins,
+            windowSeconds: guildCfg.wardenVelocityWindow ?? DEFAULT_VELOCITY.windowSeconds,
+            churnCount: guildCfg.wardenVelocityChurn ?? DEFAULT_VELOCITY.churnCount
+        });
+        if (hit) alertWardenVelocity(member.guild, hit, guildCfg).catch(err => console.error('warden velocity alert error:', err.message));
+    }
 }));
 
 client.on(Events.GuildMemberRemove, safe(async (member) => {
     if (member.user && !member.user.bot) {
         departureStore.create({ guildId: member.guild.id, userId: member.id, username: member.user.username ?? null, globalName: member.user.globalName ?? null, nickname: member.nickname ?? null, leftAt: new Date() }).catch(err => console.error('departure save error:', err.message));
     }
-    if (botKicks.delete(`${member.guild.id}:${member.id}`)) return;
+    const leaveInvite = inviteTracker.recordLeave(member.guild.id, member.id);
+    const inviterLabel = leaveInvite ? inviteTracker.formatInviter(leaveInvite.row) : '';
+    const inviteField = leaveInvite ? (inviteTracker.formatInviteCode(leaveInvite.row) ?? '') : '';
+    const invBtns = inviteButtons(leaveInvite?.row?.invite_code, { revocable: leaveInvite?.row?.source !== 'vanity' });
+    const wasBotKick = botKicks.delete(`${member.guild.id}:${member.id}`);
+    const guildCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(member.guild.id).catch(() => null) : null;
+    const writeInviteLeave = async (skipChannelId = null) => {
+        if (!leaveInvite || !guildCfg?.inviteLogChannelId || guildCfg.inviteLogChannelId === skipChannelId) return;
+        const whoLeft = member.user?.username ? `${plainText(member.user.username)} (\`${member.id}\`)` : `\`${member.id}\``;
+        const row = leaveInvite.row;
+        const suffix = wasBotKick ? ' (kicked)' : '';
+        const line = row.source === 'invite'
+            ? `${whoLeft} left (${row.invite_code ? `\`${row.invite_code}\`, ` : ''}by ${shortInviter(member.guild, row)})${suffix}`
+            : row.source === 'vanity'
+                ? `${whoLeft} left (vanity \`${row.invite_code}\`)${suffix}`
+                : `${whoLeft} left (unknown invite)${suffix}`;
+        await sendInviteLine(member.guild, guildCfg.inviteLogChannelId, eventTitle('member_leave', line));
+    };
+    if (wasBotKick) {
+        await writeInviteLeave();
+        return;
+    }
     const kick = await findExecutor(member.guild, AuditLogEvent.MemberKick, member.id);
+    if (kick?.executor) recordAuditNuke(member.guild, kick.executor, 'kick').catch(() => null);
+    let kickInfraction = null;
+    if (kick && guildCfg?.nativeKickInfractions !== false) {
+        kickInfraction = await createInfraction({
+            guild_id: member.guild.id,
+            target_user_id: member.id,
+            moderator_id: kick.executor?.id || client.user.id,
+            rule_id: null,
+            rule_text_snapshot: kick.reason || 'kicked (no reason given)',
+            action_type: 'kick'
+        }).catch(() => null);
+    }
+    const mainKind = kick ? 'moderation' : 'members';
     await sendLog(member.guild, {
-        title: kick ? 'member kicked' : 'member left',
-        kind: kick ? 'moderation' : 'members',
+        title: kick ? `member kicked${kickInfraction ? `: infraction #${kickInfraction.case_number}` : ''}` : 'member left',
+        kind: mainKind,
         color: kick ? COLORS.danger : COLORS.muted,
+        buttons: invBtns,
         fields: [
             { name: 'user', value: who(member.user), inline: true },
             { name: 'joined', value: member.joinedAt ? member.joinedAt.toISOString() : '' , inline: true },
             { name: 'roles', value: member.roles?.cache.filter(r => r.id !== member.guild.id).map(r => `<@&${r.id}>`).join(', ') },
             { name: 'moderator', value: kick ? who(kick.executor) : '' },
-            { name: 'reason', value: kick?.reason }
+            { name: 'reason', value: kick?.reason },
+            { name: 'invited by', value: inviterLabel, inline: true },
+            { name: 'invite', value: inviteField, inline: true }
         ]
     });
+    await writeInviteLeave(logDestination(mainKind, guildCfg).id);
 }));
 
 const MAX_APPEAL_QUESTIONS = 7;
@@ -7078,12 +9005,12 @@ async function getExtras(guildId) {
     const src = doc ?? config;
     const custom = Array.isArray(src.appealQuestions) && src.appealQuestions.length > 0;
     const extras = {
-        watchdog: { enabled: src.watchdogEnabled !== false, channels: src.watchdogChannels || 3, seconds: src.watchdogSeconds || 30, mute: src.watchdogMute || '1d', action: WATCHDOG_ACTIONS.includes(src.watchdogAction) ? src.watchdogAction : 'mute' },
-        honeypot: { channelId: src.honeypotChannelId || null, action: src.honeypotAction || 'softban', invite: !!src.honeypotInvite },
+        watchdog: { enabled: src.watchdogEnabled !== false, channels: src.watchdogChannels || 3, seconds: src.watchdogSeconds || 30, minChars: src.watchdogMinChars ?? 5, mute: src.watchdogMute || '1d', action: WATCHDOG_ACTIONS.includes(src.watchdogAction) ? src.watchdogAction : 'mute', pingModRole: !!src.watchdogPingModRole },
+        honeypot: { enabled: src.honeypotEnabled === undefined ? Boolean(src.honeypotChannelId) : Boolean(src.honeypotEnabled), channelId: src.honeypotChannelId || null, messageId: src.honeypotMessageId || null, count: src.honeypotCount || 0, title: src.honeypotTitle || null, body: src.honeypotBody || null, action: src.honeypotAction || 'softban', invite: !!src.honeypotInvite },
         appeals: { enabled: !!src.appealsEnabled, channelId: src.appealsChannelId || null, questions: custom ? src.appealQuestions.map(q => ({ label: q.label, hint: q.hint || '' })) : [], custom, blocked: Array.isArray(src.appealBlocked) ? src.appealBlocked : [] },
         modRoleId: src.modRoleId || null,
-        modmail: { enabled: !!src.modmailEnabled, channelId: src.modmailChannelId || null, asServer: src.modmailAsServer !== false, ping: src.modmailPing !== false, greeting: src.modmailGreeting || null, closeMessage: src.modmailCloseMessage || null, blocked: Array.isArray(src.modmailBlocked) ? src.modmailBlocked : [] },
-        joinGate: { enabled: !!src.joinGateEnabled, days: src.joinGateDays || 7, action: src.joinGateAction || 'kick', mute: src.joinGateMute || '1d', noAvatar: !!src.joinGateNoAvatar, allowed: Array.isArray(src.joinGateAllowed) ? src.joinGateAllowed : [] },
+        modmail: { enabled: !!src.modmailEnabled, channelId: src.modmailChannelId || null, panelChannelId: src.modmailPanelChannelId || null, panelMessageId: src.modmailPanelMessageId || null, panelTitle: src.modmailPanelTitle || null, panelBody: src.modmailPanelBody || null, asServer: src.modmailAsServer !== false, ping: src.modmailPing !== false, greeting: src.modmailGreeting || null, closeMessage: src.modmailCloseMessage || null, blocked: Array.isArray(src.modmailBlocked) ? src.modmailBlocked : [] },
+        joinGate: { enabled: !!src.joinGateEnabled, days: src.joinGateDays || 7, action: src.joinGateAction || 'kick', mute: src.joinGateMute || '1d', noAvatar: !!src.joinGateNoAvatar, quips: !!src.joinGateQuips, allowed: Array.isArray(src.joinGateAllowed) ? src.joinGateAllowed : [], blocked: Array.isArray(src.joinGateBlocked) ? src.joinGateBlocked : [], reasons: (src.joinGateReasons && typeof src.joinGateReasons === 'object' && !Array.isArray(src.joinGateReasons)) ? { ...src.joinGateReasons } : {} },
         lockdown: src.lockdown || null
     };
     extrasCache.set(guildId, extras);
@@ -7097,6 +9024,7 @@ async function setExtras(guildId, update) {
         fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
     }
     extrasCache.clear();
+    guildConfigCache.delete(guildId);
 }
 
 const isStaff = (member) => Boolean(member?.permissions?.has(PermissionFlagsBits.ManageMessages) || member?.permissions?.has(PermissionFlagsBits.Administrator));
@@ -7104,16 +9032,16 @@ const isStaff = (member) => Boolean(member?.permissions?.has(PermissionFlagsBits
 const recentPosts = new Map();
 const caughtUntil = new Map();
 
-function postSignature(message) {
+function postSignature(message, minChars = 5) {
     const text = String(message.content || '').toLowerCase().replace(/\s+/g, ' ').trim();
     const files = [...message.attachments.values()].map(a => `${a.size}:${a.contentType}`).sort().join(',');
-    return files || /https?:\/\//.test(text) || text.length >= 20 ? `${text}|${files}` : null;
+    return files || /https?:\/\//.test(text) || text.length >= minChars ? `${text}|${files}` : null;
 }
 
 async function checkCompromised(message) {
     const settings = (await getExtras(message.guildId)).watchdog;
     if (!settings.enabled) return false;
-    const signature = postSignature(message);
+    const signature = postSignature(message, settings.minChars);
     if (!signature) return false;
     const key = `${message.guildId}:${message.author.id}`;
     const now = Date.now();
@@ -7122,7 +9050,7 @@ async function checkCompromised(message) {
         message.delete().catch(() => null);
         return true;
     }
-    const kept = (recentPosts.get(key) || []).filter(p => now - p.at < settings.seconds * 1000);
+    const kept = (recentPosts.get(key) || []).filter(p => now - p.at < settings.seconds * 1000 && p.messageId !== message.id);
     kept.push({ signature, channelId: message.channelId, messageId: message.id, at: now, content: message.content, files: [...message.attachments.values()].map(describeAttachment) });
     recentPosts.delete(key);
     recentPosts.set(key, kept.slice(-30));
@@ -7138,11 +9066,11 @@ async function checkCompromised(message) {
 const WATCHDOG_ACTIONS = ['mute', 'softban', 'kick', 'ban'];
 
 const WATCHDOG_DM = {
-    mute: 'duplicate messages across multiple channels (likely compromised). change password + enable 2FA, then contact staff.',
-    out: 'duplicate messages across multiple channels (likely compromised). change password + enable 2FA, then rejoin.',
-    ban: 'duplicate messages across multiple channels (likely compromised). change password + enable 2FA.'
+    mute: 'redundant payload across multiple channels. account assumed compromised. change password + enable 2FA, then contact staff.',
+    out: 'redundant payload across multiple channels. account assumed compromised. change password + enable 2FA, then rejoin.',
+    ban: 'redundant payload across multiple channels. account assumed compromised. change password + enable 2FA.'
 };
-const WATCHDOG_DONE = (action, duration) => (action === 'mute' ? `timed out for ${duration.label}` : action === 'kick' ? 'kicked' : action === 'ban' ? `banned${duration.permanent ? '' : ` for ${duration.label}`}` : 'softbanned; their messages from the last day were removed');
+const WATCHDOG_DONE = (action, duration) => (action === 'mute' ? `timed out for ${duration.label}` : action === 'kick' ? 'kicked' : action === 'ban' ? `banned${duration.permanent ? '' : ` for ${duration.label}`}` : 'softbanned; 1d purged');
 const WATCHDOG_NEXT = { mute: ['softban', 'kick', 'ban'], kick: ['ban'], softban: ['ban'], ban: [] };
 
 async function watchdogAct({ guild, user, member, action, duration, reason, channelId, by }) {
@@ -7154,7 +9082,7 @@ async function watchdogAct({ guild, user, member, action, duration, reason, chan
         done = await member.timeout(Math.min(duration.ms ?? MAX_TIMEOUT_MS, MAX_TIMEOUT_MS), reason).then(() => true).catch(() => false);
     } else {
         const invite = action === 'ban' ? null : await rejoinInvite(guild, channelId);
-        dm = await dmUser({ guild, user, action, reason: action === 'ban' ? WATCHDOG_DM.ban : WATCHDOG_DM.out, duration: action === 'ban' ? duration : undefined, note: invite ? `rejoin once secured:\n${invite}` : undefined });
+        dm = await dmUser({ guild, user, action, title: 'Triggered Watchdog', icon: 'watchdog', reason: action === 'ban' ? WATCHDOG_DM.ban : WATCHDOG_DM.out, duration: action === 'ban' ? duration : undefined, note: invite ? `rejoin once secured:\n${invite}` : undefined });
         const key = `${guild.id}:${user.id}`;
         if (action === 'kick') {
             botKicks.add(key);
@@ -7168,7 +9096,7 @@ async function watchdogAct({ guild, user, member, action, duration, reason, chan
         setTimeout(() => { botKicks.delete(key); botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
     }
     const infraction = done ? await createInfraction({ guild_id: guild.id, target_user_id: user.id, moderator_id: by, rule_id: null, rule_text_snapshot: reason, action_type: action, ...(action === 'mute' || action === 'ban' ? durationColumns(duration) : {}) }) : null;
-    if (done && action === 'mute') dm = await dmUser({ guild, user, action: 'mute', reason: WATCHDOG_DM.mute, duration, infraction });
+    if (done && action === 'mute') dm = await dmUser({ guild, user, action: 'mute', title: 'Triggered Watchdog', icon: 'watchdog', reason: WATCHDOG_DM.mute, duration, infraction });
     return { done, dm, infraction };
 }
 
@@ -7190,11 +9118,13 @@ async function punishCompromised(message, posts, settings) {
         return guild.channels.cache.get(p.channelId)?.messages.delete(p.messageId).catch(() => null);
     }));
     const result = done ? WATCHDOG_DONE(action, duration) : `not ${action === 'mute' ? 'timed out' : action === 'kick' ? 'kicked' : action === 'ban' ? 'banned' : 'softbanned'} (their role is too high, or okite lacks the permission)`;
+    const wExtras = await getExtras(guild.id);
     logInBackground(guild, {
-        title: `compromised account caught${infraction ? ` / infraction #${infraction.case_number}` : ''}`,
-        kind: 'moderation',
+        title: `Triggered Watchdog${infraction ? `: infraction #${infraction.case_number}` : ''}`,
+        kind: 'security',
+        bannerLayer: 'watchdog',
         color: COLORS.coffee,
-        pingRole: (await getExtras(guild.id)).modRoleId,
+        pingRole: wExtras.watchdog.pingModRole ? wExtras.modRoleId : null,
         buttons: watchdogButtons(author.id, done ? WATCHDOG_NEXT[action] : WATCHDOG_NEXT.mute),
         fields: [
             { name: 'user', value: who(author), inline: true },
@@ -7235,15 +9165,23 @@ async function handleWatchdogButton(interaction) {
         const { done, infraction } = await watchdogAct({ guild, user, member, action, duration, reason, channelId: interaction.channelId, by: interaction.user.id });
         if (!done) return interaction.editReply(pick(QUIPS.aboveOkite)).catch(() => null);
         said = `${WATCHDOG_DONE(action, duration)}${infraction ? ` (infraction #${infraction.case_number})` : ''}.`;
-        logInBackground(guild, { title: `compromised account ${action === 'ban' ? 'banned' : action === 'kick' ? 'kicked' : 'softbanned'}${infraction ? ` / infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: [{ name: 'user', value: who(user), inline: true }, { name: 'moderator', value: who(interaction.user), inline: true }] });
+        logInBackground(guild, { title: `compromised account ${action === 'ban' ? 'banned' : action === 'kick' ? 'kicked' : 'softbanned'}${infraction ? `: infraction #${infraction.case_number}` : ''}`, kind: 'moderation', color: COLORS.danger, fields: [{ name: 'user', value: who(user), inline: true }, { name: 'moderator', value: who(interaction.user), inline: true }] });
     }
     const message = interaction.message;
     if (message) {
-        const left = (message.components ?? []).flatMap(c => c.components ?? []).map(b => b.customId).filter(id => id?.startsWith('wdx:')).map(id => id.split(':')[1]);
+        const card = message.components.find(c => c.type === ComponentType.Container);
+        const controls = [...message.components, ...(card?.components ?? [])].find(c => c.components?.some(b => b.customId?.startsWith('wdx:')));
+        const left = (controls?.components ?? []).map(b => b.customId).filter(id => id?.startsWith('wdx:')).map(id => id.split(':')[1]);
         const actions = action === 'purge' ? left.filter(a => a !== 'purge') : left.filter(a => a !== 'purge' && (WATCHDOG_NEXT[action] ?? []).includes(a));
         const keepPurge = action !== 'purge' && left.includes('purge');
         const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`logid:${userId}`).setLabel('Get User-ID').setStyle(ButtonStyle.Secondary), ...watchdogButtons(userId, actions, keepPurge));
-        const components = (message.components ?? []).map(c => ((c.components ?? []).some(b => b.customId?.startsWith('wdx:')) ? row : c));
+        const components = message.components.map(c => {
+            if (c === controls) return row;
+            if (c !== card || !card.components.includes(controls)) return c;
+            const updated = new ContainerBuilder(c.toJSON());
+            updated.spliceComponents(card.components.indexOf(controls), 1, row);
+            return updated;
+        });
         await message.edit({ components }).catch(err => console.error('watchdog card edit error:', err.message));
     }
     return interaction.editReply(said).catch(() => null);
@@ -7263,14 +9201,118 @@ async function rejoinInvite(guild, preferredId) {
 }
 
 const HONEYPOT_RESULT = {
-    softban: 'softbanned; their messages from the last day were removed',
-    ban: 'banned; their messages from the last day were removed',
+    softban: 'softbanned; 1d purged',
+    ban: 'banned; 1d purged',
     mute: 'timed out for 1 day'
 };
 
+const HONEYPOT_TEXT = { softban: 'a **softban**', ban: 'an immediate **ban**', mute: 'a **1d mute**' };
+
+const DEFAULT_HONEYPOT_TITLE = "Don't text here";
+const DEFAULT_HONEYPOT_BODY = 'decoy for compromised accounts. texting here results in {action}.';
+
+function honeypotCustomizeModal(hp) {
+    const titleInput = new TextInputBuilder()
+        .setCustomId('hp_title')
+        .setLabel('Header (markdown ok; blank resets default)')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(256)
+        .setPlaceholder(DEFAULT_HONEYPOT_TITLE);
+    if (hp?.title) titleInput.setValue(String(hp.title).slice(0, 256));
+    const bodyInput = new TextInputBuilder()
+        .setCustomId('hp_body')
+        .setLabel('Body (markdown ok; {action} = action text)')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(1000)
+        .setPlaceholder(DEFAULT_HONEYPOT_BODY);
+    if (hp?.body) bodyInput.setValue(String(hp.body).slice(0, 1000));
+    return new ModalBuilder()
+        .setCustomId('hp:modal')
+        .setTitle('Customize Honeypot')
+        .addComponents(
+            new ActionRowBuilder().addComponents(titleInput),
+            new ActionRowBuilder().addComponents(bodyInput)
+        );
+}
+
+async function handleHoneypotCustomize(interaction) {
+    if (!interaction.guild) return interaction.reply({ content: 'server only.', ephemeral: true });
+    const perms = interaction.memberPermissions;
+    if (!perms?.has(PermissionFlagsBits.ManageChannels) && !perms?.has(PermissionFlagsBits.Administrator) && interaction.user.id !== interaction.guild.ownerId) {
+        return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+    }
+    const current = (await getExtras(interaction.guild.id)).honeypot;
+    if (interaction.isButton()) return interaction.showModal(honeypotCustomizeModal(current));
+    const rawTitle = interaction.fields.getTextInputValue('hp_title')?.trim() || '';
+    const rawBody = interaction.fields.getTextInputValue('hp_body')?.trim() || '';
+    await setExtras(interaction.guild.id, {
+        honeypotTitle: rawTitle || null,
+        honeypotBody: rawBody || null
+    });
+    const now = (await getExtras(interaction.guild.id)).honeypot;
+    if (now.enabled && now.channelId) await syncHoneypotCard(interaction.guild, now, { repost: true }).catch(() => null);
+    const note = (!rawTitle && !rawBody) ? 'honeypot card reset to defaults.' : 'honeypot card updated.';
+    return interaction.reply({ content: now.enabled && now.channelId ? note : `${note} (enable honeypot to post it)`, ephemeral: true });
+}
+
+function honeypotCard(action, count = 0, custom = {}) {
+    const emoji = client.application?.emojis.cache.find(e => e.name === 'honeypot');
+    const thumb = emoji ? `https://cdn.discordapp.com/emojis/${emoji.id}.png?size=128` : null;
+    const btn = new ButtonBuilder().setCustomId('hp:count').setLabel(`\u2002Caught: ${count}`).setStyle(ButtonStyle.Secondary).setDisabled(true);
+    if (emoji) btn.setEmoji({ id: emoji.id, name: emoji.name });
+    const actionText = HONEYPOT_TEXT[action] || HONEYPOT_TEXT.softban;
+    const header = custom?.title || DEFAULT_HONEYPOT_TITLE;
+    const body = (custom?.body || DEFAULT_HONEYPOT_BODY).replaceAll('{action}', actionText);
+    const container = new ContainerBuilder()
+        .addTextDisplayComponents(textBlock(header))
+        .addSeparatorComponents(divider());
+    return containerHeader(
+        container,
+        body,
+        thumb
+    ).addActionRowComponents(new ActionRowBuilder().addComponents(btn));
+}
+
+async function syncHoneypotCard(guild, hp, { repost = false } = {}) {
+    if (!hp?.channelId) return;
+    const channel = guild.channels.cache.get(hp.channelId) ?? await guild.channels.fetch(hp.channelId).catch(() => null);
+    if (!channel?.isTextBased?.() || typeof channel.send !== 'function') return;
+    await loadPictureEmojis();
+    const payload = { components: [honeypotCard(hp.action, hp.count || 0, hp)], flags: V2_FLAG, allowedMentions: { parse: [] } };
+    if (hp.messageId) {
+        const msg = await channel.messages.fetch(hp.messageId).catch(() => null);
+        if (msg) {
+            if (!repost) {
+                await msg.edit(payload).catch(() => null);
+                return;
+            }
+            suppressedDeletes.add(msg.id);
+            await msg.delete().catch(() => null);
+        }
+    }
+    const sent = await channel.send(payload).catch(() => null);
+    if (sent) await setExtras(guild.id, { honeypotMessageId: sent.id });
+}
+
+async function bumpHoneypotCount(guild, hp) {
+    let count = (hp.count || 0) + 1;
+    if (process.env.MONGODB_URI) {
+        const doc = await Guild.findOneAndUpdate({ guildId: guild.id }, { $inc: { honeypotCount: 1 } }, { upsert: true, new: true }).lean().catch(() => null);
+        if (doc) count = doc.honeypotCount;
+        extrasCache.clear();
+    } else {
+        config.honeypotCount = count;
+        fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
+        extrasCache.clear();
+    }
+    await syncHoneypotCard(guild, { ...hp, count }, { repost: true }).catch(() => null);
+}
+
 async function checkHoneypot(message) {
     const honeypot = (await getExtras(message.guildId)).honeypot;
-    if (!honeypot.channelId || message.channelId !== honeypot.channelId) return false;
+    if (!honeypot.enabled || !honeypot.channelId || message.channelId !== honeypot.channelId) return false;
     const { guild, author } = message;
     suppressedDeletes.add(message.id);
     message.delete().catch(() => null);
@@ -7283,7 +9325,7 @@ async function checkHoneypot(message) {
     const mute = parseDuration('1d');
     const able = action === 'mute' ? member?.moderatable : (member ? member.bannable : true);
     const invite = able && action === 'softban' && honeypot.invite ? await rejoinInvite(guild, message.channelId) : null;
-    const dm = able ? await dmUser({ guild, user: author, action, reason: 'triggered honeypot / decoy. account assumed compromised.', note: invite ? `rejoin once secured:\n${invite}` : undefined, duration: action === 'mute' ? mute : action === 'ban' ? { permanent: true, label: 'Permanent' } : undefined }) : 'off';
+    const dm = able ? await dmUser({ guild, user: author, action, title: 'Triggered Honeypot', icon: 'honeypot', reason: 'triggered honeypot / decoy. account assumed compromised.', note: invite ? `rejoin once secured:\n${invite}` : undefined, duration: action === 'mute' ? mute : action === 'ban' ? { permanent: true, label: 'Permanent' } : undefined }) : 'off';
     let done = false;
     if (able && action === 'mute') done = await member.timeout(mute.ms, reason).then(() => true).catch(() => false);
     else if (able) {
@@ -7295,18 +9337,19 @@ async function checkHoneypot(message) {
     }
     const infraction = done ? await createInfraction({ guild_id: guild.id, target_user_id: author.id, moderator_id: client.user.id, rule_id: null, rule_text_snapshot: 'triggered the honeypot', action_type: action, ...(action === 'mute' ? durationColumns(mute) : {}) }) : null;
     logInBackground(guild, {
-        title: `honeypot triggered${infraction ? ` / infraction #${infraction.case_number}` : ''}`,
-        kind: 'moderation',
+        title: `honeypot triggered${infraction ? `: infraction #${infraction.case_number}` : ''}`,
+        kind: 'honeypot',
         color: COLORS.danger,
         fields: [
             { name: 'user', value: who(author), inline: true },
             { name: 'action', value: done ? HONEYPOT_RESULT[action] : `failed to ${action}; role hierarchy or missing permission`, inline: true },
             { name: 'channel', value: `<#${message.channelId}>`, inline: true },
-            { name: 'DM', value: dm === 'sent' ? (invite ? 'sent, with a one-use rejoin invite' : 'sent') : dm === 'failed' ? 'their DMs are closed' : '', inline: true },
+            { name: 'DM', value: dm === 'sent' ? (invite ? 'sent, with a one-use rejoin invite' : 'sent') : dm === 'failed' ? 'failed (closed or blocked)' : '', inline: true },
             { name: 'message', value: clip(message.content, 1000), code: Boolean(message.content) },
             { name: 'files', value: [...message.attachments.values()].map(describeAttachment).join('\n') }
         ]
     });
+    if (done) bumpHoneypotCount(guild, honeypot).catch(() => null);
     return true;
 }
 
@@ -7498,9 +9541,12 @@ async function handleAppealDecision(interaction) {
         if (settled) return interaction.followUp({ content: said, ephemeral: true }).catch(() => null);
         return interaction.reply({ content: !open ? said : 'appeal already being handled', ephemeral: true });
     }
-    if (step === 'appealdecide' && !['accept', 'void', 'ok'].includes(verdict)) {
-        const input = new TextInputBuilder().setCustomId('note').setLabel('Note to the user (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500);
-        return interaction.showModal(new ModalBuilder().setCustomId(`appealdeny:${verdict}:${id}`).setTitle(verdict === 'block' ? 'Deny + Block' : 'Deny appeal').addComponents(new ActionRowBuilder().addComponents(input)));
+    if (step === 'appealdecide' && !lapseVerdict) {
+        const accepting = verdict === 'accept';
+        const input = new TextInputBuilder().setCustomId('note').setLabel(accepting ? 'reason to share (optional)' : 'Note to the user (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500);
+        const action = accepting ? 'appealaccept' : 'appealdeny';
+        const title = accepting ? 'accept appeal' : verdict === 'block' ? 'Deny + Block' : 'Deny appeal';
+        return interaction.showModal(new ModalBuilder().setCustomId(`${action}:${verdict}:${id}`).setTitle(title).addComponents(new ActionRowBuilder().addComponents(input)));
     }
     appealsDeciding.add(id);
     try {
@@ -7534,7 +9580,7 @@ async function closeLapsedAppeal(interaction, record, verdict) {
     const decision = voiding ? `infraction voided by ${interaction.user.username}${dmSent ? '' : ' / DM failed'}` : `closed by ${interaction.user.username} / infraction kept`;
     await interaction.editReply(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(() => interaction.message?.edit(renderAppeal({ record: { ...record, status }, user, target, decision })).catch(err => console.error('appeal update error:', err.message)));
     logInBackground(guild, {
-        title: `${kind} appeal ${voiding ? 'cleared after the punishment ended' : 'closed after the punishment ended'}${record.caseNumber ? ` / infraction #${record.caseNumber}` : ''}`,
+        title: `${kind} appeal ${voiding ? 'cleared after the punishment ended' : 'closed after the punishment ended'}${record.caseNumber ? `: infraction #${record.caseNumber}` : ''}`,
         kind: 'moderation',
         color: voiding ? COLORS.good : COLORS.muted,
         fields: [
@@ -7605,7 +9651,7 @@ async function decideAppeal(interaction, record, step, verdict) {
     const kind = APPEAL_KINDS[record.kind] ? record.kind : 'ban';
     const accepting = verdict === 'accept';
     const blocking = verdict === 'block';
-    const note = step === 'appealdeny' ? (interaction.fields.getTextInputValue('note') || '').trim() : '';
+    const note = step === 'appealaccept' || step === 'appealdeny' ? (interaction.fields.getTextInputValue('note') || '').trim() : '';
     const guild = interaction.guild;
     const user = await client.users.fetch(record.userId).catch(() => null);
     if (accepting) {
@@ -7622,7 +9668,7 @@ async function decideAppeal(interaction, record, step, verdict) {
             await endPunishments(guild.id, record.userId, 'mute');
         }
         if (database && record.caseNumber) {
-            await database.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: 'appeal accepted' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
+            await database.from('infractions').update({ status: 'voided', voided_by: interaction.user.id, voided_at: new Date().toISOString(), void_reason: note || 'appeal accepted' }).eq('guild_id', guild.id).eq('case_number', record.caseNumber);
         }
     }
     if (blocking) {
@@ -7633,15 +9679,17 @@ async function decideAppeal(interaction, record, step, verdict) {
     await appealStore.update(record._id, { status, decidedBy: interaction.user.id, decidedAt: new Date(), decisionNote: note || null });
     const target = database && record.caseNumber ? await getInfraction(guild.id, record.caseNumber) : null;
     const server = `**${plainText(guild.name)}**`;
-    const dmText = accepting
-        ? `Your appeal to ${server} was accepted.\n${APPEAL_KINDS[kind].lifted}`
-        : [`Your appeal to ${server} was denied.`, ...(note ? ['Note from the mods:', quoteBlock(note), ''] : []), blocking ? 'You can no longer appeal in this server.' : 'You can appeal again in 7 days.'].join('\n');
+    const dmText = [
+        `Your appeal to ${server} was ${status}.`,
+        ...(note ? ['Note from the mods:', quoteBlock(note), ''] : []),
+        accepting ? APPEAL_KINDS[kind].lifted : blocking ? 'You can no longer appeal in this server.' : 'You can appeal again in 7 days.'
+    ].join('\n');
     const container = containerHeader(new ContainerBuilder(), dmText, guild.iconURL?.({ extension: 'png', size: 256 }) ?? okiteIcon());
     const dmSent = user ? await user.send({ flags: V2_FLAG, components: [container], allowedMentions: { parse: [] } }).then(() => true).catch(() => false) : false;
     const decision = `${blocking ? 'denied and blocked' : status} by ${interaction.user.username}${dmSent ? '' : ' / DM failed'}`;
     await interaction.editReply(renderAppeal({ record: { ...record, status, decisionNote: note }, user, target, decision })).catch(err => console.error('appeal update error:', err.message));
     logInBackground(guild, {
-        title: `${kind === 'warn' ? 'warning' : kind} appeal ${blocking ? 'denied and blocked' : status}${record.caseNumber ? ` / infraction #${record.caseNumber}` : ''}`,
+        title: `${kind === 'warn' ? 'warning' : kind} appeal ${blocking ? 'denied and blocked' : status}${record.caseNumber ? `: infraction #${record.caseNumber}` : ''}`,
         kind: 'moderation',
         color: accepting ? COLORS.good : COLORS.danger,
         fields: [
@@ -7662,19 +9710,18 @@ function alreadySet(interaction, content) {
 
 const describeExtras = {
     watchdog: (c) => c.enabled
-        ? `watchdog is on: the same message (with a link, a file, or 20+ characters) in ${c.channels} channels within ${c.seconds}s gets the account ${c.action === 'kick' ? 'kicked' : c.action === 'softban' ? 'softbanned (their messages from the last day removed)' : c.action === 'ban' ? `banned ${parseDuration(c.mute)?.permanent ? 'permanently' : `for ${c.mute}`}` : `timed out for ${c.mute}`} and the copies deleted.`
-        : 'watchdog is off. turn it on with `/watchdog enabled:true`.',
-    honeypot: (h) => h.channelId
-        ? `honeypot is <#${h.channelId}>: anyone who is not staff and posts there gets ${h.action === 'mute' ? 'timed out for 1 day' : `${h.action === 'ban' ? 'banned' : 'softbanned'}, which removes their messages from the last day`}.`
-        + (h.channelId && h.action === 'softban' ? (h.invite ? ' their DM includes a one-use invite to rejoin, in case the account was compromised.' : ' turn on `invite` to DM them a one-use invite to rejoin.') : '')
-        : 'no honeypot channel. set one with `/honeypot channel:#channel`.',
+        ? `watchdog: **on** (${c.channels}ch / ${c.seconds}s / min ${c.minChars}ch → ${c.action === 'kick' ? 'kick' : c.action === 'softban' ? 'softban' : c.action === 'ban' ? `ban ${parseDuration(c.mute)?.permanent ? 'perm' : c.mute}` : `mute ${c.mute}`}; delete copies / pingmodrole: ${c.pingModRole ? 'on' : 'off'})`
+        : 'watchdog: **off**',
+    honeypot: (h) => h.enabled && h.channelId
+        ? `honeypot: <#${h.channelId}> (${h.action === 'mute' ? 'mute 1d' : h.action === 'ban' ? 'ban' : 'softban 1d purge'}${h.action === 'softban' ? ` / rejoin invite: ${h.invite ? 'on' : 'off'}` : ''})`
+        : (h.channelId ? `honeypot: **off** (<#${h.channelId}>)` : 'honeypot: **off**'),
     appeals: (a) => [
-        a.enabled && a.channelId ? `appeals are on and go to <#${a.channelId}>. ban, mute, kick and warning DMs get an appeal button.` : 'appeals are off. turn them on with `/appeals setup channel:#channel`.',
+        a.enabled && a.channelId ? `appeals: **on** → <#${a.channelId}>` : 'appeals: **off**',
         a.custom ? 'questions (`{action}` becomes banned, muted, kicked or warned):' : 'questions (the defaults, worded for each action, until you add your own):',
         ...(a.custom ? a.questions : defaultQuestions('ban')).map((q, i) => `\`${i + 1}\` ${q.label}${q.hint ? ` / hint: ${q.hint}` : ''}`),
         ...(a.blocked.length ? [`blocked from appealing: ${a.blocked.length} user${a.blocked.length === 1 ? '' : 's'}`] : [])
     ].join('\n'),
-    modRole: (id) => (id ? `mod role is <@&${id}>. it is pinged on compromised-account alerts and attachment prompts.` : 'no mod role. set one with `/modrole role:@role`.')
+    modRole: (id) => (id ? `mod role: <@&${id}>.` : 'mod role: **none**.')
 };
 
 const memoryStores = new Map();
@@ -7774,7 +9821,72 @@ const crc32 = (buf) => {
     return (c ^ 0xffffffff) >>> 0;
 };
 function roundPng(buf) {
-    if (buf.length < 33 || buf.readUInt32BE(0) !== 0x89504e47) return buf;
+    const image = decodePng(buf);
+    if (!image) return buf;
+    const { width, height, rgba } = image;
+    const cx = width / 2, cy = height / 2, r = Math.min(cx, cy);
+    for (let i = 0; i < width * height; i++) {
+        const d = Math.hypot((i % width) + 0.5 - cx, Math.floor(i / width) + 0.5 - cy);
+        rgba[i * 4 + 3] = Math.round(rgba[i * 4 + 3] * Math.min(1, Math.max(0, r - d + 0.5)));
+    }
+    return encodePng(width, height, rgba);
+}
+
+function avatarStrip(before, after) {
+    const images = [decodePng(before), decodePng(after)];
+    if (images.some(image => !image)) return null;
+    const W = 800, H = 132, S = 128;
+    const pixels = Buffer.alloc(W * H * 4);
+    for (const [i, { width, height, rgba }] of images.entries()) {
+        const ox = 228 + i * 216, oy = 2, r = S / 2;
+        for (let y = 0; y < S; y++) {
+            const y0 = y * height / S, y1 = (y + 1) * height / S;
+            const sy0 = Math.floor(y0), sy1 = Math.min(height - 1, Math.floor(y1 - 1e-6));
+            for (let x = 0; x < S; x++) {
+                const mask = Math.min(1, Math.max(0, r - Math.hypot(x + 0.5 - r, y + 0.5 - r) + 0.5));
+                if (mask <= 0) continue;
+                const x0 = x * width / S, x1 = (x + 1) * width / S;
+                const sx0 = Math.floor(x0), sx1 = Math.min(width - 1, Math.floor(x1 - 1e-6));
+                let R = 0, G = 0, B = 0, A = 0, wSum = 0;
+                for (let sy = sy0; sy <= sy1; sy++) {
+                    const wy = Math.min(y1, sy + 1) - Math.max(y0, sy);
+                    for (let sx = sx0; sx <= sx1; sx++) {
+                        const w = wy * (Math.min(x1, sx + 1) - Math.max(x0, sx));
+                        const p = 4 * (sy * width + sx);
+                        const wa = w * rgba[p + 3];
+                        R += rgba[p] * wa; G += rgba[p + 1] * wa; B += rgba[p + 2] * wa; A += wa;
+                        wSum += w;
+                    }
+                }
+                const dst = 4 * ((oy + y) * W + ox + x);
+                if (A > 0) {
+                    pixels[dst] = Math.round(R / A);
+                    pixels[dst + 1] = Math.round(G / A);
+                    pixels[dst + 2] = Math.round(B / A);
+                    pixels[dst + 3] = Math.round((A / wSum) * mask);
+                }
+            }
+        }
+    }
+    const seg = (px, py, ax, ay, bx, by) => {
+        const dx = bx - ax, dy = by - ay;
+        const t = Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
+        return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+    };
+    for (let y = 42; y <= 90; y++) for (let x = 372; x <= 428; x++) {
+        const d = Math.min(seg(x, y, 376, 66, 421, 66), seg(x, y, 407, 51, 422, 66), seg(x, y, 407, 81, 422, 66));
+        const alpha = Math.min(1, Math.max(0, 3.2 - d + 0.5));
+        if (alpha > 0) {
+            const p = 4 * (y * W + x);
+            pixels[p] = 0xb5; pixels[p + 1] = 0xba; pixels[p + 2] = 0xc1;
+            pixels[p + 3] = Math.round(255 * alpha);
+        }
+    }
+    return encodePng(W, H, pixels);
+}
+
+function decodePng(buf) {
+    if (buf.length < 33 || buf.readUInt32BE(0) !== 0x89504e47) return null;
     let at = 8, width = 0, height = 0, depth = 0, type = 0, interlace = 0, palette = null, alphas = null;
     const data = [];
     while (at + 8 <= buf.length) {
@@ -7789,8 +9901,8 @@ function roundPng(buf) {
         at += 12 + len;
     }
     const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[type];
-    if (depth !== 8 || interlace || !channels || !width || !height || (type === 3 && !palette)) return buf;
-    const raw = zlib.inflateSync(Buffer.concat(data));
+    if (depth !== 8 || interlace || !channels || !width || !height || width > 1024 || height > 1024 || (type === 3 && !palette)) return null;
+    const raw = zlib.inflateSync(Buffer.concat(data), { maxOutputLength: (width * channels + 1) * height });
     const stride = width * channels;
     const px = Buffer.alloc(stride * height);
     for (let y = 0; y < height; y++) {
@@ -7813,7 +9925,6 @@ function roundPng(buf) {
         }
     }
     const rgba = Buffer.alloc(width * height * 4);
-    const cx = width / 2, cy = height / 2, r = Math.min(cx, cy);
     for (let i = 0; i < width * height; i++) {
         const s = i * channels, o = i * 4;
         let R, G, B, A = 255;
@@ -7822,10 +9933,13 @@ function roundPng(buf) {
         else if (type === 4) [R, G, B, A] = [px[s], px[s], px[s], px[s + 1]];
         else if (type === 0) R = G = B = px[s];
         else [R, G, B, A] = [palette[px[s] * 3], palette[px[s] * 3 + 1], palette[px[s] * 3 + 2], alphas && px[s] < alphas.length ? alphas[px[s]] : 255];
-        const d = Math.hypot((i % width) + 0.5 - cx, Math.floor(i / width) + 0.5 - cy);
         rgba[o] = R; rgba[o + 1] = G; rgba[o + 2] = B;
-        rgba[o + 3] = Math.round(A * Math.min(1, Math.max(0, r - d + 0.5)));
+        rgba[o + 3] = A;
     }
+    return { width, height, rgba };
+}
+
+function encodePng(width, height, rgba) {
     const lines = Buffer.alloc((width * 4 + 1) * height);
     for (let y = 0; y < height; y++) rgba.copy(lines, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4);
     const chunk = (name, body) => {
@@ -7841,7 +9955,7 @@ function roundPng(buf) {
     ihdr.writeUInt32BE(height, 4);
     ihdr[8] = 8;
     ihdr[9] = 6;
-    return Buffer.concat([buf.subarray(0, 8), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(lines)), chunk('IEND', Buffer.alloc(0))]);
+    return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(lines)), chunk('IEND', Buffer.alloc(0))]);
 }
 function loadPictureEmojis() {
     pictureEmojisLoaded ??= client.application.emojis.fetch()
@@ -7853,12 +9967,12 @@ async function pictureEmoji(kind, id, hash, url) {
     if (!client.application || !url) return '';
     await loadPictureEmojis();
     const key = `${kind}_${id}`;
-    const name = `${key}_${String(hash || 'none').replace(/[^a-z0-9]/gi, '').slice(0, 7)}o`.slice(0, 32);
+    const name = `${key}_${String(hash || 'none').replace(/[^a-z0-9]/gi, '').slice(0, 7)}c`.slice(0, 32);
     const current = pictureEmojis.get(key);
     if (current?.name === name) {
         pictureEmojis.delete(key);
         pictureEmojis.set(key, current);
-        return `<:${current.name}:${current.id}>`;
+        return `<${current.animated ? 'a' : ''}:${current.name}:${current.id}>`;
     }
     try {
         const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -7872,13 +9986,13 @@ async function pictureEmoji(kind, id, hash, url) {
             pictureEmojis.delete(oldKey);
             old.delete().catch(() => null);
         }
-        return `<:${emoji.name}:${emoji.id}>`;
+        return `<${emoji.animated ? 'a' : ''}:${emoji.name}:${emoji.id}>`;
     } catch (err) {
         console.error('picture emoji error:', err.message);
         return '';
     }
 }
-const userEmoji = (user) => (user ? pictureEmoji('av', user.id, user.avatar ?? 'default', user.displayAvatarURL?.({ extension: 'png', size: 128 })) : '');
+const userEmoji = (user) => (user ? pictureEmoji('av', user.id, user.avatar ?? 'default', user.displayAvatarURL?.({ extension: 'png', size: 128, forceStatic: true })) : '');
 const guildEmoji = (guild) => pictureEmoji('sv', guild.id, guild.icon, guild.iconURL?.({ extension: 'png', size: 128 }));
 const withPicture = async (picture, label) => `${(await picture) || ''}  ${label}`.trim();
 const unix = (value) => Math.floor(new Date(value).getTime() / 1000);
@@ -7928,12 +10042,18 @@ function renderTicketHeader({ ticket, user, member, record }) {
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# opened <t:${unix(ticket.createdAt ?? Date.now())}:R>${openedBy} / ${status}${reason}`));
     const components = [container];
     if (ticket.status !== 'closed') {
-        components.push(new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`mmreply:${ticket._id}:1`).setLabel('Reply').setStyle(ButtonStyle.Primary),
-            new ButtonBuilder().setCustomId(`mmreply:${ticket._id}:0`).setLabel('Reply as mod').setStyle(ButtonStyle.Secondary),
+        const row = new ActionRowBuilder();
+        if (ticket.mode !== 'thread') {
+            row.addComponents(
+                new ButtonBuilder().setCustomId(`mmreply:${ticket._id}:1`).setLabel('Reply').setStyle(ButtonStyle.Primary),
+                new ButtonBuilder().setCustomId(`mmreply:${ticket._id}:0`).setLabel('Reply as mod').setStyle(ButtonStyle.Secondary)
+            );
+        }
+        row.addComponents(
             new ButtonBuilder().setCustomId(`mmclaim:${ticket._id}`).setLabel(ticket.claimedBy ? 'Unclaim' : 'Claim').setStyle(ButtonStyle.Secondary),
             new ButtonBuilder().setCustomId(`mmclose:${ticket._id}`).setLabel('Close').setStyle(ButtonStyle.Danger)
-        ));
+        );
+        components.push(row);
     }
     return { flags: V2_FLAG, components, allowedMentions: { parse: [] } };
 }
@@ -7968,10 +10088,124 @@ async function modmailGuildsFor(user) {
     return out;
 }
 
+const DEFAULT_PANEL_TITLE = 'Support Tickets';
+const DEFAULT_PANEL_BODY = 'click below to open a private ticket with staff.';
+
+function modmailPanelCard(settings = {}) {
+    const title = settings.panelTitle || DEFAULT_PANEL_TITLE;
+    const body = settings.panelBody || DEFAULT_PANEL_BODY;
+    const container = new ContainerBuilder()
+        .addTextDisplayComponents(textBlock(title))
+        .addSeparatorComponents(divider())
+        .addTextDisplayComponents(textBlock(body));
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('mmpanel:open').setLabel('Create ticket').setStyle(ButtonStyle.Primary)
+    );
+    return { flags: V2_FLAG, components: [container, row], allowedMentions: { parse: [] } };
+}
+
+function modmailPanelCustomizeModal(settings = {}) {
+    const titleInput = new TextInputBuilder()
+        .setCustomId('mm_panel_title')
+        .setLabel('Header (markdown ok; blank resets default)')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(256)
+        .setPlaceholder(DEFAULT_PANEL_TITLE);
+    if (settings.panelTitle) titleInput.setValue(String(settings.panelTitle).slice(0, 256));
+    const bodyInput = new TextInputBuilder()
+        .setCustomId('mm_panel_body')
+        .setLabel('Body (markdown ok; blank resets default)')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(1000)
+        .setPlaceholder(DEFAULT_PANEL_BODY);
+    if (settings.panelBody) bodyInput.setValue(String(settings.panelBody).slice(0, 1000));
+    return new ModalBuilder()
+        .setCustomId('mmpanel:custommodal')
+        .setTitle('Customize Ticket Panel')
+        .addComponents(
+            new ActionRowBuilder().addComponents(titleInput),
+            new ActionRowBuilder().addComponents(bodyInput)
+        );
+}
+
+async function syncModmailPanel(guild, settings, { repost = false } = {}) {
+    if (!settings?.panelChannelId) return null;
+    const channel = guild.channels.cache.get(settings.panelChannelId) ?? await guild.channels.fetch(settings.panelChannelId).catch(() => null);
+    if (!channel?.isTextBased?.() || typeof channel.send !== 'function') return null;
+    const payload = modmailPanelCard(settings);
+    if (settings.panelMessageId) {
+        const msg = await channel.messages.fetch(settings.panelMessageId).catch(() => null);
+        if (msg) {
+            if (!repost) {
+                await msg.edit(payload).catch(() => null);
+                return msg;
+            }
+            suppressedDeletes.add(msg.id);
+            await msg.delete().catch(() => null);
+        }
+    }
+    const sent = await channel.send(payload).catch(() => null);
+    if (sent) await setExtras(guild.id, { modmailPanelMessageId: sent.id });
+    return sent;
+}
+
+async function openThreadTicket(guild, user, topic) {
+    const extras = await getExtras(guild.id);
+    const settings = extras.modmail;
+    if (!settings.panelChannelId) return { error: 'ticket panel not configured' };
+    if (settings.blocked.includes(user.id)) return { error: 'you are blocked from opening tickets' };
+    const existing = await ticketStore.findOne({ guildId: guild.id, userId: user.id, status: 'open', mode: 'thread' });
+    if (existing) {
+        const thread = await ticketThread(existing);
+        if (thread) return { ticket: existing, thread, existing: true };
+        await ticketStore.update(existing._id, { status: 'closed', closedBy: client.user.id, closedAt: new Date(), closeReason: 'the ticket thread was deleted' });
+    }
+    const channel = guild.channels.cache.get(settings.panelChannelId) ?? await guild.channels.fetch(settings.panelChannelId).catch(() => null);
+    if (!channel) return { error: 'the ticket panel channel is missing' };
+    const number = (await ticketStore.count({ guildId: guild.id })) + 1;
+    const ticket = await ticketStore.create({ guildId: guild.id, userId: user.id, mode: 'thread', number, openedBy: user.id, status: 'open', lastActivity: new Date() });
+    const [member, record] = await Promise.all([guild.members.fetch(user.id).catch(() => null), userRecord(guild, user.id).catch(() => null)]);
+    const header = renderTicketHeader({ ticket, user, member, record });
+    const name = clip(`ticket-${number}-${user.username}`, 100);
+    let thread = null;
+    let headerMessage = null;
+    try {
+        thread = await channel.threads.create({ name, autoArchiveDuration: 10080, type: ChannelType.PrivateThread, invitable: false });
+        await thread.members.add(user.id).catch(() => null);
+        headerMessage = await thread.send(header);
+    } catch (err) {
+        console.error('thread ticket open error:', err.message);
+        await ticketStore.remove(ticket._id);
+        if (thread) await thread.delete().catch(() => null);
+        return { error: 'failed to create private thread; requires `Create Private Threads`, `Send Messages in Threads`, `Manage Threads`' };
+    }
+    const patch = { channelId: thread.id, headerId: headerMessage?.id ?? null, threadId: thread.id };
+    await ticketStore.update(ticket._id, patch);
+    Object.assign(ticket, patch);
+    const ping = settings.ping ? extras.modRoleId : null;
+    if (ping) await thread.send({ content: `<@&${ping}>`, allowedMentions: { parse: [], roles: [ping] } }).catch(() => null);
+    const openNote = topic?.trim() ? `${await withPicture(userEmoji(user), userName(user))}\n${clip(topic.trim(), 1900)}` : null;
+    if (openNote) await thread.send(cardPayload(`-# ${openNote}`)).catch(() => null);
+    if (settings.greeting) await thread.send(cardPayload(clip(settings.greeting, 1500))).catch(() => null);
+    logInBackground(guild, {
+        title: `modmail ticket opened: #${number}`,
+        kind: 'general',
+        color: COLORS.info,
+        fields: [
+            { name: 'user', value: who(user), inline: true },
+            { name: 'mode', value: 'private thread', inline: true },
+            { name: 'thread', value: `<#${thread.id}>`, inline: true }
+        ]
+    });
+    return { ticket, thread };
+}
+
 async function openTicket(guild, user, openedBy) {
     const extras = await getExtras(guild.id);
     const settings = extras.modmail;
-    const existing = await ticketStore.findOne({ guildId: guild.id, userId: user.id, status: 'open' });
+    const existing = await ticketStore.findOne({ guildId: guild.id, userId: user.id, status: 'open', mode: { $ne: 'thread' } });
     if (existing) {
         const thread = await ticketThread(existing);
         if (thread) return { ticket: existing, thread, existing: true };
@@ -8246,7 +10480,7 @@ async function closeTicket({ ticket, guild, by, reason, silent, byMember = false
         const settings = (await getExtras(guild.id)).modmail;
         const user = await client.users.fetch(current.userId).catch(() => null);
         let dm = 'skipped';
-        if (!silent && !byMember && user) {
+        if (!silent && !byMember && current.mode !== 'thread' && user) {
             const note = [
                 `your ticket with ${plainText(guild.name)} was closed.`,
                 ...(reason ? [quoteBlock(clip(reason, 900))] : []),
@@ -8258,8 +10492,9 @@ async function closeTicket({ ticket, guild, by, reason, silent, byMember = false
         const thread = await ticketThread(current);
         const file = thread ? await ticketTranscript(thread, current, user, guild).catch(() => null) : null;
         if (thread) {
-            const dmLine = byMember ? null : dm === 'failed' ? 'DM failed (close note not sent).' : dm === 'skipped' ? 'closed silently; no DM.' : null;
-            await thread.send(cardPayload(`-# ${await withPicture(userEmoji(by), userName(by))} closed the ticket${reason ? `\n${quoteBlock(clip(reason, 900))}` : ''}`, [], dmLine)).catch(() => null);
+            const closeExtra = current.mode === 'thread' && settings.closeMessage ? `\n\n${clip(settings.closeMessage, 1500)}` : null;
+            const dmLine = current.mode === 'thread' ? null : byMember ? null : dm === 'failed' ? 'DM failed (close note not sent).' : dm === 'skipped' ? 'closed silently; no DM.' : null;
+            await thread.send(cardPayload(`-# ${await withPicture(userEmoji(by), userName(by))} closed the ticket${reason ? `\n${quoteBlock(clip(reason, 900))}` : ''}${closeExtra || ''}`, [], dmLine)).catch(() => null);
             await thread.setLocked(true).catch(() => null);
             await thread.setArchived(true).catch(() => null);
         }
@@ -8285,7 +10520,7 @@ async function ticketFromThread(channelId) {
 }
 
 async function openTickets(userId) {
-    const open = (await ticketStore.find({ userId, status: 'open' })).filter(t => client.guilds.cache.has(t.guildId));
+    const open = (await ticketStore.find({ userId, status: 'open', mode: { $ne: 'thread' } })).filter(t => client.guilds.cache.has(t.guildId));
     const at = (t) => new Date(t.activeAt ?? t.createdAt ?? 0).getTime();
     return open.sort((x, y) => at(y) - at(x));
 }
@@ -8394,6 +10629,50 @@ function modmailReplyModal(ticketId, asServer) {
 async function handleModmailComponent(interaction) {
     const [step, a, b] = interaction.customId.split(':');
 
+    if (step === 'mmpanel') {
+        if (!interaction.guild) return interaction.reply({ content: 'this only works in a server.', ephemeral: true });
+        const settings = (await getExtras(interaction.guild.id)).modmail;
+        if (a === 'edit' || a === 'custommodal') {
+            const perms = interaction.memberPermissions;
+            if (!perms?.has(PermissionFlagsBits.ManageChannels) && !perms?.has(PermissionFlagsBits.Administrator) && interaction.user.id !== interaction.guild.ownerId) {
+                return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+            }
+            if (a === 'edit') return interaction.showModal(modmailPanelCustomizeModal(settings));
+            const rawTitle = interaction.fields.getTextInputValue('mm_panel_title')?.trim() || '';
+            const rawBody = interaction.fields.getTextInputValue('mm_panel_body')?.trim() || '';
+            await setExtras(interaction.guild.id, {
+                modmailPanelTitle: rawTitle || null,
+                modmailPanelBody: rawBody || null
+            });
+            const now = (await getExtras(interaction.guild.id)).modmail;
+            if (now.panelChannelId) await syncModmailPanel(interaction.guild, now, { repost: true }).catch(() => null);
+            return interaction.reply({ content: (!rawTitle && !rawBody) ? 'ticket panel reset to defaults.' : 'ticket panel updated.', ephemeral: true });
+        }
+        if (settings.blocked.includes(interaction.user.id)) return interaction.reply({ content: 'you are blocked from opening tickets here.', ephemeral: true });
+        if (a === 'open') {
+            const existing = await ticketStore.findOne({ guildId: interaction.guild.id, userId: interaction.user.id, status: 'open', mode: 'thread' });
+            if (existing) {
+                const thread = await ticketThread(existing);
+                if (thread) return interaction.reply({ content: `you already have an open ticket: <#${thread.id}>`, ephemeral: true });
+                await ticketStore.update(existing._id, { status: 'closed', closedBy: client.user.id, closedAt: new Date(), closeReason: 'the ticket thread was deleted' });
+            }
+            return interaction.showModal(new ModalBuilder().setCustomId('mmpanel:modal').setTitle('Open Ticket').addComponents(
+                new ActionRowBuilder().addComponents(
+                    new TextInputBuilder().setCustomId('topic').setLabel('How can staff help?').setStyle(TextInputStyle.Paragraph).setMaxLength(1000).setRequired(true)
+                )
+            ));
+        }
+        if (a === 'modal') {
+            await interaction.deferReply({ ephemeral: true });
+            const topic = interaction.fields.getTextInputValue('topic')?.trim() || '';
+            const opened = await openThreadTicket(interaction.guild, interaction.user, topic);
+            if (opened.error) return interaction.editReply(`failed to open ticket: ${opened.error}.`);
+            if (opened.existing) return interaction.editReply(`you already have an open ticket: <#${opened.thread.id}>`);
+            return interaction.editReply(`ticket opened: <#${opened.thread.id}>`);
+        }
+        return null;
+    }
+
     if (['mmopen', 'mmopenpick', 'mmcancel', 'mmcloseask', 'mmcloseyes', 'mmswitch', 'mmview', 'mmignore'].includes(step)) {
         if (step === 'mmcancel') return interaction.update(cardPayload('okay, nothing changed.'));
         if (step === 'mmview') return viewModmail(interaction, a);
@@ -8416,13 +10695,18 @@ async function handleModmailComponent(interaction) {
 
     if (!interaction.guild) return interaction.reply({ content: 'this only works in a server.', ephemeral: true });
     const perms = interaction.memberPermissions;
-    if (!(perms?.has(PermissionFlagsBits.ManageMessages) || perms?.has(PermissionFlagsBits.Administrator))) {
-        return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
-    }
+    const isModCaller = Boolean(perms?.has(PermissionFlagsBits.ManageMessages) || perms?.has(PermissionFlagsBits.Administrator));
     const ticket = await ticketStore.get(a);
     if (!ticket || ticket.guildId !== interaction.guildId) return interaction.reply({ content: 'that ticket no longer exists.', ephemeral: true });
     if (ticket.status !== 'open') return interaction.reply({ content: 'that ticket is already closed.', ephemeral: true });
+    const ownerClosingThread = ticket.mode === 'thread' && ticket.userId === interaction.user.id && (step === 'mmclose' || step === 'mmclosemodal');
+    if (!isModCaller && !ownerClosingThread) {
+        return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
+    }
 
+    if (step === 'mmreply' || step === 'mmreplymodal') {
+        if (ticket.mode === 'thread') return interaction.reply({ content: 'reply directly inside this thread.', ephemeral: true });
+    }
     if (step === 'mmreply') return interaction.showModal(modmailReplyModal(ticket._id, b === '1'));
     if (step === 'mmreplymodal') {
         await interaction.deferReply({ ephemeral: true });
@@ -8440,41 +10724,89 @@ async function handleModmailComponent(interaction) {
         return null;
     }
     if (step === 'mmclose') {
-        return interaction.showModal(new ModalBuilder().setCustomId(`mmclosemodal:${ticket._id}`).setTitle('Close ticket').addComponents(
-            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('reason').setLabel('Reason (sent to the user)').setStyle(TextInputStyle.Paragraph).setMaxLength(900).setRequired(false)),
-            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('silent').setLabel('Close silently? type yes to skip the DM').setStyle(TextInputStyle.Short).setMaxLength(3).setRequired(false))
-        ));
+        const rows = [
+            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('reason').setLabel('Reason (optional)').setStyle(TextInputStyle.Paragraph).setMaxLength(900).setRequired(false))
+        ];
+        if (ticket.mode !== 'thread') {
+            rows.push(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('silent').setLabel('Close silently? type yes to skip the DM').setStyle(TextInputStyle.Short).setMaxLength(3).setRequired(false)));
+        }
+        return interaction.showModal(new ModalBuilder().setCustomId(`mmclosemodal:${ticket._id}`).setTitle('Close ticket').addComponents(...rows));
     }
     if (step === 'mmclosemodal') {
         await interaction.deferReply({ ephemeral: true });
         const reason = interaction.fields.getTextInputValue('reason')?.trim() || null;
-        const silent = /^y/i.test(interaction.fields.getTextInputValue('silent') || '');
-        const dm = await closeTicket({ ticket, guild: interaction.guild, by: interaction.user, reason, silent });
+        const silent = ticket.mode === 'thread' ? true : /^y/i.test(interaction.fields.getTextInputValue('silent') || '');
+        const dm = await closeTicket({ ticket, guild: interaction.guild, by: interaction.user, reason, silent, byMember: ticket.mode === 'thread' && !isModCaller });
         return interaction.editReply(`closed.${dm === 'failed' ? ' DM failed (close note not sent).' : ''}`);
     }
     return null;
 }
 
-const describeModmail = (m) => (m.enabled && m.channelId
-    ? [
-        `modmail is on. tickets go to <#${m.channelId}>.`,
+const describeModmail = (m) => [
+    m.enabled && m.channelId ? `modmail: **on** → <#${m.channelId}>` : 'modmail: **off**',
+    ...(m.panelChannelId ? [`\`-\` ticket panel: <#${m.panelChannelId}>`] : []),
+    ...(m.enabled && m.channelId ? [
         `\`-\` replies go out ${m.asServer ? 'as the server' : 'with the mod\'s name'} by default`,
         `\`-\` new tickets ${m.ping ? 'ping the mod role (see `modrole`)' : 'do not ping anyone'}`,
         `\`-\` greeting: ${m.greeting ? `\n${quoteBlock(clip(m.greeting, 500))}` : 'none'}`,
         `\`-\` close message: ${m.closeMessage ? `\n${quoteBlock(clip(m.closeMessage, 500))}` : 'none'}`,
         `\`-\` blocked: ${m.blocked.length ? m.blocked.slice(0, 20).map(id => `<@${id}>`).join(', ') : 'nobody'}`
-    ].join('\n')
-    : 'modmail is off. turn it on with `/modmail setup channel:#channel`.');
+    ] : [])
+].join('\n');
 
 async function runModmailCommand(interaction, { isMod, isManager }) {
     const { options, guild } = interaction;
     const sub = options.getSubcommand();
     const settings = (await getExtras(guild.id)).modmail;
-    const managerOnly = ['setup', 'off', 'greeting', 'closing', 'block', 'unblock'];
+    const managerOnly = ['setup', 'off', 'panel', 'greeting', 'closing', 'block', 'unblock'];
     if (managerOnly.includes(sub) && !isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
     if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
 
     if (sub === 'settings') return interaction.reply({ content: describeModmail(settings), ephemeral: true, allowedMentions: { parse: [] } });
+
+    if (sub === 'panel') {
+        const channel = options.getChannel('channel');
+        const customize = options.getBoolean('customize') ?? false;
+        const off = options.getBoolean('off') ?? false;
+        if (customize) {
+            if (typeof interaction.showModal === 'function') return interaction.showModal(modmailPanelCustomizeModal(settings));
+            const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('mmpanel:edit').setLabel('Customize Ticket Panel').setStyle(ButtonStyle.Primary));
+            return interaction.reply({ content: 'click below to edit the ticket panel header and text:', components: [row], ephemeral: true });
+        }
+        if (off) {
+            if (settings.panelChannelId && settings.panelMessageId) {
+                const oldCh = guild.channels.cache.get(settings.panelChannelId) ?? await guild.channels.fetch(settings.panelChannelId).catch(() => null);
+                if (oldCh?.messages) {
+                    suppressedDeletes.add(settings.panelMessageId);
+                    await oldCh.messages.delete(settings.panelMessageId).catch(() => null);
+                }
+            }
+            await setExtras(guild.id, { modmailPanelChannelId: null, modmailPanelMessageId: null });
+            return interaction.reply({ content: 'ticket panel removed.', ephemeral: true });
+        }
+        const targetChannel = channel ?? (settings.panelChannelId ? (guild.channels.cache.get(settings.panelChannelId) ?? await guild.channels.fetch(settings.panelChannelId).catch(() => null)) : null);
+        if (!targetChannel || targetChannel.type !== ChannelType.GuildText) {
+            return interaction.reply({ content: 'pick a text channel for the ticket panel (`/modmail panel channel:#ticket`).', ephemeral: true });
+        }
+        const need = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.CreatePrivateThreads, PermissionFlagsBits.SendMessagesInThreads, PermissionFlagsBits.ManageThreads];
+        const missing = targetChannel.permissionsFor(guild.members.me)?.missing(need) ?? need;
+        if (missing.length) return interaction.reply({ content: `okite is missing ${missing.map(p => String(p).replace(/([a-z])([A-Z])/g, '$1 $2')).join(', ')} in <#${targetChannel.id}>.`, ephemeral: true });
+        if (settings.panelChannelId && settings.panelMessageId && settings.panelChannelId !== targetChannel.id) {
+            const oldCh = guild.channels.cache.get(settings.panelChannelId) ?? await guild.channels.fetch(settings.panelChannelId).catch(() => null);
+            if (oldCh?.messages) {
+                suppressedDeletes.add(settings.panelMessageId);
+                await oldCh.messages.delete(settings.panelMessageId).catch(() => null);
+            }
+        }
+        await setExtras(guild.id, {
+            modmailPanelChannelId: targetChannel.id,
+            ...(settings.panelChannelId !== targetChannel.id ? { modmailPanelMessageId: null } : {})
+        });
+        const now = (await getExtras(guild.id)).modmail;
+        const sent = await syncModmailPanel(guild, now, { repost: true });
+        if (!sent) return interaction.reply({ content: `failed to post ticket panel in <#${targetChannel.id}>.`, ephemeral: true });
+        return interaction.reply({ content: `ticket panel posted in <#${targetChannel.id}>.`, ephemeral: true });
+    }
 
     if (managerOnly.includes(sub)) {
         const update = {};
@@ -8505,8 +10837,8 @@ async function runModmailCommand(interaction, { isMod, isManager }) {
             else list.delete(user.id);
             update.modmailBlocked = [...list];
             if (sub === 'block') {
-                const open = await ticketStore.findOne({ guildId: guild.id, userId: user.id, status: 'open' });
-                if (open) await closeTicket({ ticket: open, guild, by: interaction.user, reason: 'blocked from modmail', silent: true });
+                const opens = await ticketStore.find({ guildId: guild.id, userId: user.id, status: 'open' });
+                for (const open of opens) await closeTicket({ ticket: open, guild, by: interaction.user, reason: 'blocked from modmail', silent: true });
             }
         }
         await setExtras(guild.id, update);
@@ -8536,7 +10868,7 @@ async function runModmailCommand(interaction, { isMod, isManager }) {
     };
 
     if (sub === 'open') {
-        if (!settings.enabled || !settings.channelId) return interaction.reply({ content: 'modmail is off. set it up with `/modmail setup` first.', ephemeral: true });
+        if (!settings.enabled || !settings.channelId) return interaction.reply({ content: 'modmail is off.', ephemeral: true });
         const user = options.getUser('user');
         const text = (options.getString('message') || '').trim();
         if (!user || user.bot) return interaction.reply({ content: 'bots not allowed', ephemeral: true });
@@ -8563,6 +10895,7 @@ async function runModmailCommand(interaction, { isMod, isManager }) {
     if (!ticket) return interaction.reply({ content: 'requires an open modmail ticket.', ephemeral: true });
 
     if (sub === 'reply') {
+        if (ticket.mode === 'thread') return interaction.reply({ content: 'reply directly inside this thread.', ephemeral: true });
         const text = (options.getString('message') || '').trim();
         if (!interaction.sourceMessage) await interaction.deferReply({ ephemeral: true });
         const result = await modWrites({ ticket, guild, mod: interaction.user, text, attachments: files, asServer });
@@ -8604,6 +10937,11 @@ async function renderWhois(guild, user) {
         about.push(`\`-\` not in the server${ban ? ' / banned' : ''}`);
         if (ban?.reason) about.push(quoteBlock(clip(ban.reason.replace(/\s+/g, ' '), 300)));
     }
+    const joinInvite = inviteTracker.getJoinSource(guild.id, user.id);
+    if (joinInvite) {
+        const codeText = inviteTracker.formatInviteCode(joinInvite);
+        about.push(`\`-\` invited by: ${inviteTracker.formatInviter(joinInvite)}${codeText ? ` via ${codeText}` : ''}`);
+    }
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(about.join('\n')));
 
     const labels = Object.fromEntries((await getServerRules(guild.id).catch(() => [])).map(r => [r.id, r.label]));
@@ -8624,7 +10962,7 @@ function renderNotes(user, notes) {
     const container = containerHeader(new ContainerBuilder(), head, user.displayAvatarURL?.() || okiteIcon());
     const body = notes.length
         ? notes.map((n, i) => `\`${i + 1}\` <@${n.authorId}> <t:${unix(n.createdAt)}:R>\n${quoteBlock(clip(plainText(n.text), 600))}`).join('\n')
-        : 'no notes yet. add one with `/note add`.';
+        : 'no notes.';
     container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(clip(body, 3800)));
     return { flags: V2_FLAG | MessageFlags.Ephemeral, components: [container], allowedMentions: { parse: [] } };
 }
@@ -8783,12 +11121,15 @@ async function runVoiceCommand(interaction) {
     return interaction.editReply(`moved ${moved} member${moved === 1 ? '' : 's'} to <#${to.id}>.${failed > 0 ? ` ${failed} failed.` : ''}`);
 }
 
-const describeJoinGate = (g) => (g.enabled
-    ? [
-        `join gate is on: accounts younger than ${g.days} day${g.days === 1 ? '' : 's'}${g.noAvatar ? ', or with no profile picture,' : ''} are ${g.action === 'kick' ? 'kicked' : g.action === 'mute' ? `timed out for ${g.mute}` : 'only logged'} when they join.`,
-        `\`-\` allowed through anyway: ${g.allowed.length ? g.allowed.slice(0, 20).map(id => `<@${id}>`).join(', ') : 'nobody'}`
-    ].join('\n')
-    : 'join gate is off. turn it on with `/joingate enabled:true`.');
+const describeJoinGate = (g) => [
+    `\`-\` enabled: **${g.enabled ? 'true' : 'false'}**`,
+    `\`-\` min age: **${g.days}d**`,
+    `\`-\` no-avatar: **${g.noAvatar ? 'on' : 'off'}**`,
+    `\`-\` quips: **${g.quips ? 'on' : 'off'}**`,
+    `\`-\` action: **${g.action}**${g.action === 'mute' ? ` (${g.mute})` : ''}`,
+    `\`-\` whitelisted: ${g.allowed.length ? g.allowed.slice(0, 20).map(id => `<@${id}>`).join(', ') : 'none'}`,
+    `\`-\` blacklisted: ${g.blocked.length ? g.blocked.slice(0, 20).map(id => g.reasons?.[id] ? `<@${id}> (${plainText(g.reasons[id])})` : `<@${id}>`).join(', ') : 'none'}`
+].join('\n');
 
 async function runJoinGateCommand(interaction) {
     const { options, guild } = interaction;
@@ -8798,16 +11139,30 @@ async function runJoinGateCommand(interaction) {
     const action = options.getString('action');
     const mute = options.getString('mute');
     const noAvatar = options.getBoolean('noavatar');
-    const allow = options.getUser('allow');
+    const quips = options.getBoolean('quips');
+    const whitelist = options.getUser('whitelist');
+    const blacklist = options.getUser('blacklist');
+    const rawReason = options.getString('reason');
+    const reason = rawReason ? rawReason.trim().slice(0, 200) : null;
+    const unblacklist = options.getUser('unblacklist');
     const unallow = options.getUser('unallow');
-    const given = [enabled, days, action, mute, noAvatar, allow, unallow].some(v => v !== null && v !== undefined);
+    const given = [enabled, days, action, mute, noAvatar, quips, whitelist, blacklist, reason, unblacklist, unallow].some(v => v !== null && v !== undefined);
     if (!given) return interaction.reply({ content: describeJoinGate(current), ephemeral: true, allowedMentions: { parse: [] } });
+    if (reason && !blacklist) return interaction.reply({ content: 'reason only applies with `blacklist`.', ephemeral: true });
     if (action && !['kick', 'mute', 'log'].includes(action)) return interaction.reply({ content: 'the action is `kick`, `mute` or `log`.', ephemeral: true });
+    if (mute && (action ?? current.action) !== 'mute') return interaction.reply({ content: 'mute duration only applies when action is `mute`.', ephemeral: true });
     const muteLength = mute ? parseDuration(mute) : null;
     if (mute && (!muteLength || muteLength.permanent || muteLength.ms < 60_000 || muteLength.ms > MAX_TIMEOUT_MS)) return interaction.reply({ content: 'invalid mute duration (1m–27d)', ephemeral: true });
     const me = guild.members.me;
     const wantAction = action || current.action;
     const perms = interaction.memberPermissions;
+    if (blacklist) {
+        if (blacklist.id === client.user.id) return interaction.reply({ content: selfReply(), ephemeral: true });
+        if (blacklist.id === guild.ownerId) return interaction.reply({ content: pick(QUIPS.owner), ephemeral: true });
+        if (blacklist.id === interaction.user.id && guild.ownerId !== interaction.user.id) return interaction.reply({ content: pick(QUIPS.self), ephemeral: true });
+        if (!perms?.has(PermissionFlagsBits.KickMembers) && !perms?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: 'missing permission: **Kick Members** to blacklist users.', ephemeral: true });
+        if (!me.permissions.has(PermissionFlagsBits.KickMembers)) return interaction.reply({ content: 'okite needs **Kick Members** to auto-kick blacklisted users.', ephemeral: true });
+    }
     const needs = wantAction === 'kick' ? [PermissionFlagsBits.KickMembers, 'Kick Members'] : wantAction === 'mute' ? [PermissionFlagsBits.ModerateMembers, 'Timeout Members'] : null;
     if (needs && (enabled ?? current.enabled) && !perms?.has(needs[0]) && !perms?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: `missing permission: **${needs[1]}** to have the join gate ${wantAction} people.`, ephemeral: true });
     if ((enabled ?? current.enabled) && wantAction === 'kick' && !me.permissions.has(PermissionFlagsBits.KickMembers)) return interaction.reply({ content: 'okite needs **Kick Members** to kick new accounts.', ephemeral: true });
@@ -8818,16 +11173,28 @@ async function runJoinGateCommand(interaction) {
     if (action) update.joinGateAction = action;
     if (muteLength) update.joinGateMute = mute.trim().toLowerCase();
     if (noAvatar !== null && noAvatar !== undefined) update.joinGateNoAvatar = noAvatar;
-    if (allow || unallow) {
-        const list = new Set(current.allowed);
-        if (allow) list.add(allow.id);
-        if (unallow) list.delete(unallow.id);
-        update.joinGateAllowed = [...list];
+    if (quips !== null && quips !== undefined) update.joinGateQuips = quips;
+    if (whitelist || blacklist || unblacklist || unallow) {
+        const allowed = new Set(current.allowed);
+        const blocked = new Set(current.blocked);
+        const reasons = { ...current.reasons };
+        if (whitelist) { allowed.add(whitelist.id); blocked.delete(whitelist.id); delete reasons[whitelist.id]; }
+        if (unallow) allowed.delete(unallow.id);
+        if (blacklist) {
+            blocked.add(blacklist.id);
+            allowed.delete(blacklist.id);
+            if (reason) reasons[blacklist.id] = reason;
+            else delete reasons[blacklist.id];
+        }
+        if (unblacklist) { blocked.delete(unblacklist.id); delete reasons[unblacklist.id]; }
+        update.joinGateAllowed = [...allowed];
+        update.joinGateBlocked = [...blocked];
+        update.joinGateReasons = reasons;
     }
     await setExtras(guild.id, update);
     const now = (await getExtras(guild.id)).joinGate;
-    if (sameSetting(current, now)) return alreadySet(interaction, [days, action, mute, noAvatar, allow, unallow].every(v => v === null || v === undefined) ? `the join gate is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeJoinGate(now)}`);
-    const summary = (g) => (g.enabled ? `on / ${g.days}d / ${g.action}${g.noAvatar ? ' / no avatar' : ''}` : 'off');
+    if (sameSetting(current, now)) return alreadySet(interaction, [days, action, mute, noAvatar, quips, whitelist, blacklist, reason, unblacklist, unallow].every(v => v === null || v === undefined) ? `the join gate is already **${now.enabled ? 'on' : 'off'}**.` : `already set. ${describeJoinGate(now)}`);
+    const summary = (g) => (g.enabled ? `on / ${g.days}d / ${g.action}${g.noAvatar ? ' / no avatar' : ''}` : 'off') + (g.quips ? ' / quips' : '') + (g.blocked.length ? ` / ${g.blocked.length} blacklisted` : '');
     logInBackground(guild, {
         title: 'join gate changed',
         kind: 'server',
@@ -8843,6 +11210,39 @@ async function runJoinGateCommand(interaction) {
 async function checkJoinGate(member) {
     if (member.user.bot) return false;
     const gate = (await getExtras(member.guild.id)).joinGate;
+    if (gate.blocked.includes(member.id) && member.id !== member.guild.ownerId) {
+        const guild = member.guild;
+        const customReason = typeof gate.reasons?.[member.id] === 'string' ? gate.reasons[member.id].trim() : '';
+        const reason = customReason || (gate.quips ? pick(QUIPS.blacklist) : 'blacklisted');
+        await loadPictureEmojis();
+        const gateBanner = await resolveBanner(guild.id, 'warden');
+        const dmCard = new ContainerBuilder();
+        addBannerBlock(dmCard, gateBanner);
+        dmCard.addTextDisplayComponents(textBlock(eventTitle('warden', 'Triggered Warden')))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(quoteBlock(`removed from ${plainText(guild.name)}.`)))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`Reason:\n${quoteBlock(reason)}`))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        await member.send({ flags: V2_FLAG, components: [dmCard], ...(gateBanner ? { files: [gateBanner.file()] } : {}), allowedMentions: { parse: [] } }).catch(() => null);
+        botKicks.add(`${guild.id}:${member.id}`);
+        setTimeout(() => botKicks.delete(`${guild.id}:${member.id}`), 30000).unref();
+        const result = await member.kick(`warden blacklist: ${reason}`).then(() => 'kicked').catch(() => 'flagged (kick failed)');
+        logInBackground(guild, {
+            title: `Triggered Warden: blacklist (${result.split(' ')[0]})`,
+            kind: 'security',
+            bannerLayer: 'warden',
+            color: result.startsWith('kicked') ? COLORS.danger : COLORS.action,
+            fields: [
+                { name: 'user', value: who(member.user), inline: true },
+                { name: 'account created', value: `<t:${Math.floor(member.user.createdTimestamp / 1000)}:R>`, inline: true },
+                { name: 'result', value: result, inline: true },
+                { name: 'reason', value: reason }
+            ]
+        });
+        return result.startsWith('kicked');
+    }
     if (!gate.enabled || gate.allowed.includes(member.id)) return false;
     const ageMs = Date.now() - member.user.createdTimestamp;
     const young = ageMs < gate.days * 86400e3;
@@ -8853,23 +11253,49 @@ async function checkJoinGate(member) {
     const why = young ? `account is ${ageDays} day${ageDays === 1 ? '' : 's'} old (the minimum is ${gate.days})` : 'account has no profile picture';
     const readyAt = Math.floor((member.user.createdTimestamp + gate.days * 86400e3) / 1000);
     let result = 'flagged';
+    const shortReason = young ? `account age < ${gate.days}d` : 'default / no PFP';
     if (gate.action === 'kick') {
-        const note = young
-            ? `you can't join ${plainText(guild.name)} yet. accounts there need to be at least ${gate.days} day${gate.days === 1 ? '' : 's'} old. you can rejoin <t:${readyAt}:R>.`
-            : `you can't join ${plainText(guild.name)} without a profile picture. add one and rejoin.`;
-        await member.send(cardPayload(note)).catch(() => null);
+        const nextLine = young ? `may rejoin <t:${readyAt}:R>.` : 'set a PFP to rejoin.';
+        await loadPictureEmojis();
+        const gateBanner = await resolveBanner(guild.id, 'warden');
+        const dmCard = new ContainerBuilder();
+        addBannerBlock(dmCard, gateBanner);
+        dmCard.addTextDisplayComponents(textBlock(eventTitle('warden', 'Triggered Warden')))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(quoteBlock(`didn't meet ${plainText(guild.name)}'s entry checks.`)))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`Reason:\n${quoteBlock(shortReason)}`))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(quoteBlock(nextLine)))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        await member.send({ flags: V2_FLAG, components: [dmCard], ...(gateBanner ? { files: [gateBanner.file()] } : {}), allowedMentions: { parse: [] } }).catch(() => null);
         botKicks.add(`${guild.id}:${member.id}`);
         setTimeout(() => botKicks.delete(`${guild.id}:${member.id}`), 30000).unref();
         result = await member.kick(`join gate: ${why}`).then(() => 'kicked').catch(() => 'flagged (kick failed)');
     } else if (gate.action === 'mute') {
         const length = parseDuration(gate.mute);
         const ok = length && await member.timeout(Math.min(length.ms, MAX_TIMEOUT_MS), `join gate: ${why}`).then(() => true).catch(() => false);
-        if (ok) await member.send(cardPayload(`you were muted for ${gate.mute} on joining ${plainText(guild.name)} because your ${why}. you can talk again <t:${Math.floor((Date.now() + length.ms) / 1000)}:R>.`)).catch(() => null);
+        if (ok) {
+            await loadPictureEmojis();
+            const gateBanner = await resolveBanner(guild.id, 'warden');
+            const dmCard = new ContainerBuilder();
+            addBannerBlock(dmCard, gateBanner);
+            dmCard.addTextDisplayComponents(textBlock(eventTitle('warden', 'Triggered Warden')))
+                .addSeparatorComponents(divider())
+                .addTextDisplayComponents(textBlock(quoteBlock(`didn't meet ${plainText(guild.name)}'s entry checks.\nDuration: ${gate.mute}\nExpires: <t:${Math.floor((Date.now() + length.ms) / 1000)}:R>`)))
+                .addSeparatorComponents(divider())
+                .addTextDisplayComponents(textBlock(`Reason:\n${quoteBlock(shortReason)}`))
+                .addSeparatorComponents(divider())
+                .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+            await member.send({ flags: V2_FLAG, components: [dmCard], ...(gateBanner ? { files: [gateBanner.file()] } : {}), allowedMentions: { parse: [] } }).catch(() => null);
+        }
         result = ok ? `muted for ${gate.mute}` : 'flagged (mute failed)';
     }
     logInBackground(guild, {
-        title: `join gate: ${result.split(' ')[0]}`,
-        kind: 'members',
+        title: `Triggered Warden: gate (${result.split(' ')[0]})`,
+        kind: 'security',
+        bannerLayer: 'warden',
         color: result.startsWith('kicked') ? COLORS.danger : COLORS.action,
         fields: [
             { name: 'user', value: who(member.user), inline: true },
@@ -9077,6 +11503,9 @@ async function renderServerInfo(guild) {
     return { flags: V2_FLAG | MessageFlags.Ephemeral, components: [container], allowedMentions: { parse: [] } };
 }
 
+const { createPermissionTools, autocompletePermission } = require('./channel-perms');
+const permissionTools = createPermissionTools(database, logInBackground);
+
 const PERM_CHOICES = [
     ['ViewChannel', 'View Channel'], ['SendMessages', 'Send Messages'], ['SendMessagesInThreads', 'Send Messages in Threads'],
     ['CreatePublicThreads', 'Create Public Threads'], ['CreatePrivateThreads', 'Create Private Threads'], ['EmbedLinks', 'Embed Links'],
@@ -9142,6 +11571,7 @@ async function runPermsCommand(interaction) {
     const { guild, options } = interaction;
     if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: 'requires **Administrator**.', ephemeral: true });
     if (interaction.sourceMessage) return interaction.reply('`/perms` needs menus, so it only works as a slash command.');
+    if (['sync', 'diff', 'copy', 'why'].includes(options.getSubcommand())) return permissionTools.execute(interaction);
     const me = guild.members.me;
     if (!me.permissions.has(PermissionFlagsBits.ManageRoles) || !me.permissions.has(PermissionFlagsBits.ManageChannels)) return interaction.reply({ content: 'okite needs **Manage Roles** and **Manage Channels** for this.', ephemeral: true });
     const role = options.getRole?.('role');
@@ -9239,6 +11669,40 @@ async function handlePermsComponent(interaction) {
     return null;
 }
 
+async function renderAvatarCard(guild, user, requesterId) {
+    const member = await guild.members.fetch(user.id).catch(() => null);
+    const activeHash = member?.avatar ?? user.avatar ?? '';
+    const isAnimated = activeHash.startsWith('a_');
+    const ext = isAnimated ? 'gif' : 'png';
+    const avatarUrl = member?.displayAvatarURL({ extension: ext, size: 1024, ...(isAnimated ? {} : { forceStatic: true }) })
+        || user.displayAvatarURL({ extension: ext, size: 1024, ...(isAnimated ? {} : { forceStatic: true }) });
+    const staticUrl = member?.displayAvatarURL({ extension: 'png', size: 512, forceStatic: true }) || user.displayAvatarURL({ extension: 'png', size: 512, forceStatic: true });
+    let cardFile = null;
+    try {
+        const res = await fetchAttachment(staticUrl, { signal: AbortSignal.timeout(8000) });
+        if (res.ok) {
+            const raw = Buffer.from(await res.arrayBuffer());
+            const composed = renderAvatarBackdrop(raw, { decodePng, encodePng });
+            if (composed) cardFile = new AttachmentBuilder(composed, { name: 'avatar-card.png' });
+        }
+    } catch {}
+    const icon = await userEmoji(client.user);
+    const ts = Math.floor(Date.now() / 1000);
+    const container = new ContainerBuilder()
+        .addMediaGalleryComponents(
+            new MediaGalleryBuilder().addItems(
+                new MediaGalleryItemBuilder().setURL(cardFile ? 'attachment://avatar-card.png' : avatarUrl)
+            )
+        )
+        .addSeparatorComponents(divider())
+        .addTextDisplayComponents(textBlock(`-# ${icon ? `${icon} | ` : ''}\`${user.id}\` | <t:${ts}:t>`));
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`avdel:${requesterId}:${user.id}`).setLabel('Purge').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setLabel('Open in browser').setStyle(ButtonStyle.Link).setURL(avatarUrl)
+    );
+    return { flags: V2_FLAG, components: [container, row], ...(cardFile ? { files: [cardFile] } : {}), allowedMentions: { parse: [] } };
+}
+
 async function runExtraCommand(interaction, { isMod, isManager }) {
     if (interaction.commandName === 'perms') return runPermsCommand(interaction);
     const { commandName } = interaction;
@@ -9246,11 +11710,129 @@ async function runExtraCommand(interaction, { isMod, isManager }) {
     if (commandName === 'modmail') return runModmailCommand(interaction, { isMod, isManager });
     if (commandName === 'roles') return interaction.reply({ ...(await renderRoles(interaction.guild, 0)), flags: V2_FLAG | MessageFlags.Ephemeral });
     if (commandName === 'voice') return runVoiceCommand(interaction);
+    if (commandName === 'banner') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+        }
+        return runBannerCommand(interaction);
+    }
+    if (commandName === 'welcome' || commandName === 'autorole' || commandName === 'reactionroles') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+        }
+        if (commandName === 'welcome') return runWelcomeCommand(interaction);
+        if (commandName === 'autorole') return runAutoRoleCommand(interaction);
+        return runReactionRolesCommand(interaction);
+    }
+    if (commandName === 'warden') {
+        const group = interaction.options.getSubcommandGroup?.();
+        if (group === 'overview') {
+            if (!isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+            const cfg = (process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guild.id) : config) ?? {};
+            const lines = [
+                `\`-\` gate: **${cfg.joinGateEnabled ? 'on' : 'off'}** (${cfg.joinGateDays ?? 7}d / ${cfg.joinGateAction ?? 'kick'})`,
+                `\`-\` antiraid: **${cfg.antiRaidEnabled ? 'on' : 'off'}** (${cfg.antiRaidThreshold ?? 4} joins / ${cfg.antiRaidWindowSeconds ?? 60}s)`,
+                `\`-\` velocity: **${cfg.wardenVelocityEnabled ? 'on' : 'off'}** (${cfg.wardenVelocityJoins ?? DEFAULT_VELOCITY.joins} joins / ${cfg.wardenVelocityWindow ?? DEFAULT_VELOCITY.windowSeconds}s / churn ${cfg.wardenVelocityChurn ?? DEFAULT_VELOCITY.churnCount})`
+            ];
+            return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+        }
+        if (group === 'antiraid') {
+            if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+                return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+            }
+            return runAntiRaidCommand(interaction);
+        }
+        if (group === 'velocity') {
+            if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+                return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+            }
+            return runVelocityCommand(interaction);
+        }
+        if (!isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+        return runJoinGateCommand(interaction);
+    }
+    if (commandName === 'sentinel') {
+        if (!isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+        return runSentinelCommand(interaction);
+    }
+    if (commandName === 'vanguard') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+        }
+        const group = interaction.options.getSubcommandGroup?.();
+        if (group === 'overview') {
+            const cfg = (process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guild.id) : config) ?? {};
+            const lines = [
+                `\`-\` antinuke: **${cfg.antiNukeEnabled ? 'on' : 'off'}** (${cfg.antiNukeBanLimit ?? 5} bans / ${cfg.antiNukeKickLimit ?? 7} kicks / ${cfg.antiNukeWindowMinutes ?? 10}m | ${cfg.antiNukeMuteLimit ?? 10} mutes / ${cfg.antiNukeMuteWindowMinutes ?? 30}m | proxy: ${cfg.antiNukeProxyMod ? 'on' : 'off'})`,
+                `\`-\` integrity: **${cfg.vanguardIntegrityEnabled ? 'on' : 'off'}** (bots: ${cfg.vanguardWatchBots === false ? 'off' : 'on'} / webhooks: ${cfg.vanguardWatchWebhooks === false ? 'off' : 'on'} / perms: ${cfg.vanguardWatchPerms === false ? 'off' : 'on'} / creates: ${cfg.vanguardCreateLimit ?? DEFAULT_INTEGRITY.createLimit})`
+            ];
+            return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+        }
+        if (group === 'integrity') return runIntegrityCommand(interaction);
+        return runAntiNukeCommand(interaction);
+    }
+    if (commandName === 'antiraid') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+        }
+        return runAntiRaidCommand(interaction);
+    }
+    if (commandName === 'antinuke') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'missing permission: **Manage Server**', ephemeral: true });
+        }
+        return runAntiNukeCommand(interaction);
+    }
+    if (commandName === 'avatarconfig') {
+        if (!isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+        const wanted = interaction.options.getBoolean('enabled');
+        const current = Boolean((process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guildId).catch(() => null) : config)?.avatarCommandEnabled);
+        if (wanted === null || wanted === undefined) return interaction.reply({ content: `avatar command: **${current ? 'on' : 'off'}**`, ephemeral: true });
+        await saveGuildPatch(interaction.guildId, { avatarCommandEnabled: wanted });
+        return interaction.reply({ content: `avatar command: **${wanted ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (commandName === 'responses') {
+        if (!isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+        const wanted = interaction.options.getBoolean('enabled');
+        const current = (process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guildId).catch(() => null) : config)?.responsesEnabled !== false;
+        if (wanted === null || wanted === undefined) return interaction.reply({ content: `responses: **${current ? 'on' : 'off'}**`, ephemeral: true });
+        await saveGuildPatch(interaction.guildId, { responsesEnabled: wanted });
+        return interaction.reply({ content: `responses: **${wanted ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (commandName === 'nativeinfractions') {
+        if (!isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
+        const bans = interaction.options.getBoolean('bans');
+        const kicks = interaction.options.getBoolean('kicks');
+        const mutes = interaction.options.getBoolean('mutes');
+        const patch = {};
+        if (bans !== null && bans !== undefined) patch.nativeBanInfractions = bans;
+        if (kicks !== null && kicks !== undefined) patch.nativeKickInfractions = kicks;
+        if (mutes !== null && mutes !== undefined) patch.nativeMuteInfractions = mutes;
+        const current = (process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guildId).catch(() => null) : config) ?? {};
+        if (Object.keys(patch).length) await saveGuildPatch(interaction.guildId, patch);
+        const eff = { ...current, ...patch };
+        return interaction.reply({
+            content: [
+                'native infractions:',
+                `\`-\` bans: **${eff.nativeBanInfractions === false ? 'off' : 'on'}**`,
+                `\`-\` kicks: **${eff.nativeKickInfractions === false ? 'off' : 'on'}**`,
+                `\`-\` mutes: **${eff.nativeMuteInfractions ? 'on' : 'off'}**`
+            ].join('\n'),
+            ephemeral: true
+        });
+    }
+    if (commandName === 'scheduled') return runScheduledCommand(interaction);
+    if (commandName === 'avatar') {
+        const avCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(interaction.guildId).catch(() => null) : config;
+        if (!avCfg?.avatarCommandEnabled) return interaction.reply({ content: 'avatar command is off in this server.', ephemeral: true });
+        return interaction.reply(await renderAvatarCard(interaction.guild, interaction.options.getUser('user') ?? interaction.user, interaction.user.id));
+    }
     if (['joingate', 'lockdown'].includes(commandName) && !isManager) return interaction.reply({ content: 'missing permission: **Manage Channels**', ephemeral: true });
     if (commandName === 'joingate') return runJoinGateCommand(interaction);
     if (commandName === 'lockdown') return runLockdownCommand(interaction);
     if (!isMod) return interaction.reply({ content: 'missing permission: **Manage Messages**', ephemeral: true });
     if (commandName === 'whois') return interaction.reply(await renderWhois(interaction.guild, interaction.options.getUser('user') ?? interaction.user));
+    if (commandName === 'invites') return runInvitesCommand(interaction);
     if (commandName === 'note') return runNoteCommand(interaction);
     if (commandName === 'modstats') {
         const days = Math.min(365, Math.max(1, interaction.options.getInteger('days') ?? 30));
@@ -9260,28 +11842,972 @@ async function runExtraCommand(interaction, { isMod, isManager }) {
     return null;
 }
 
-const EXTRA_COMMANDS = ['serverinfo', 'modmail', 'roles', 'voice', 'joingate', 'lockdown', 'whois', 'note', 'modstats', 'perms'];
+const EXTRA_COMMANDS = ['serverinfo', 'modmail', 'roles', 'voice', 'joingate', 'warden', 'sentinel', 'vanguard', 'banner', 'lockdown', 'antiraid', 'antinuke', 'whois', 'avatar', 'avatarconfig', 'responses', 'nativeinfractions', 'scheduled', 'invites', 'note', 'modstats', 'perms', 'welcome', 'autorole', 'reactionroles'];
+
+async function runScheduledCommand(interaction) {
+    if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+        return interaction.reply({ content: 'requires **Administrator**.', ephemeral: true });
+    }
+    const sub = interaction.options.getSubcommand();
+    const guildId = interaction.guildId;
+    if (sub === 'list') {
+        const rows = await scheduledStore.listPending(guildId).catch(() => null);
+        if (!rows) return interaction.reply({ content: 'couldn\'t load scheduled messages.', ephemeral: true });
+        if (!rows.length) return interaction.reply({ content: 'no pending scheduled messages.', ephemeral: true });
+        const lines = rows.map(r => {
+            const ts = Math.floor(new Date(r.send_at).getTime() / 1000);
+            const snippet = r.content ? ` "${clip(r.content.replace(/\s+/g, ' '), 60)}"` : '';
+            const fileTag = r.files?.length ? ` [+${r.files.length} file${r.files.length === 1 ? '' : 's'}]` : '';
+            return `\`${r.id.slice(0, 8)}\` <#${r.channel_id}> <t:${ts}:f> (<t:${ts}:R>)${snippet}${fileTag}`;
+        });
+        return interaction.reply(cardPayload(`**scheduled messages (${rows.length}/${MAX_PENDING_PER_GUILD})**\n${lines.join('\n')}`, { color: COLORS.info }));
+    }
+    if (sub === 'cancel') {
+        const needle = String(interaction.options.getString('id') || '').trim().toLowerCase();
+        if (!needle) return interaction.reply({ content: 'give a scheduled message ID.', ephemeral: true });
+        const rows = await scheduledStore.listPending(guildId).catch(() => []);
+        const matches = rows.filter(r => r.id.toLowerCase() === needle || r.id.toLowerCase().startsWith(needle));
+        if (!matches.length) return interaction.reply({ content: `no pending scheduled message matching \`${needle}\`.`, ephemeral: true });
+        if (matches.length > 1) return interaction.reply({ content: `ambiguous ID \`${needle}\` (matched ${matches.length}). give more characters.`, ephemeral: true });
+        const target = matches[0];
+        const canceled = await scheduledStore.cancel(guildId, target.id).catch(() => null);
+        if (!canceled) return interaction.reply({ content: 'that scheduled message is no longer pending.', ephemeral: true });
+        deleteScheduledFiles(SCHEDULED_DIR, canceled.id);
+        logInBackground(interaction.guild, {
+            title: 'scheduled message canceled',
+            kind: 'moderation',
+            color: COLORS.info,
+            fields: [
+                { name: 'id', value: `\`${canceled.id.slice(0, 8)}\``, inline: true },
+                { name: 'channel', value: `<#${canceled.channel_id}>`, inline: true },
+                { name: 'moderator', value: who(interaction.user), inline: true },
+                { name: 'message', value: canceled.content ? clip(canceled.content, 1000) : '' }
+            ]
+        });
+        return interaction.reply({ content: `canceled \`${canceled.id.slice(0, 8)}\` for <#${canceled.channel_id}>.`, ephemeral: true });
+    }
+    return null;
+}
+
+let scheduledSweepRunning = false;
+async function sweepScheduledMessages() {
+    if (!database || !client.isReady() || scheduledSweepRunning) return;
+    scheduledSweepRunning = true;
+    try {
+        const due = await scheduledStore.claimDue(new Date().toISOString(), 10);
+        for (const row of due) {
+            const cleanup = () => deleteScheduledFiles(SCHEDULED_DIR, row.id);
+            const guild = client.guilds.cache.get(row.guild_id);
+            if (!guild) {
+                await scheduledStore.markFailed(row.id, 'failed', 'guild unavailable');
+                cleanup();
+                continue;
+            }
+            const overdueMs = Date.now() - new Date(row.send_at).getTime();
+            if (overdueMs > OVERDUE_GRACE_MS) {
+                await scheduledStore.markFailed(row.id, 'missed', 'bot offline past grace window');
+                cleanup();
+                logInBackground(guild, {
+                    title: 'scheduled message missed',
+                    kind: 'moderation',
+                    color: COLORS.action,
+                    fields: [
+                        { name: 'id', value: `\`${row.id.slice(0, 8)}\``, inline: true },
+                        { name: 'channel', value: `<#${row.channel_id}>`, inline: true },
+                        { name: 'scheduled for', value: `<t:${Math.floor(new Date(row.send_at).getTime() / 1000)}:F>` },
+                        { name: 'reason', value: 'overdue past 60m grace window' }
+                    ]
+                });
+                continue;
+            }
+            const channel = guild.channels.cache.get(row.channel_id) || await guild.channels.fetch(row.channel_id).catch(() => null);
+            if (!channel?.isTextBased?.()) {
+                await scheduledStore.markFailed(row.id, 'failed', 'channel deleted or not text-based');
+                cleanup();
+                logInBackground(guild, {
+                    title: 'scheduled message failed',
+                    kind: 'moderation',
+                    color: COLORS.danger,
+                    fields: [
+                        { name: 'id', value: `\`${row.id.slice(0, 8)}\``, inline: true },
+                        { name: 'reason', value: 'channel missing or not text-based' }
+                    ]
+                });
+                continue;
+            }
+            const authorMember = row.author_id === guild.ownerId ? { permissions: { has: () => true } } : await guild.members.fetch({ user: row.author_id, force: true }).catch(() => null);
+            if (!authorMember?.permissions?.has(PermissionFlagsBits.Administrator)) {
+                await scheduledStore.markFailed(row.id, 'failed', 'author no longer has Administrator');
+                cleanup();
+                logInBackground(guild, {
+                    title: 'scheduled message failed',
+                    kind: 'moderation',
+                    color: COLORS.danger,
+                    fields: [
+                        { name: 'id', value: `\`${row.id.slice(0, 8)}\``, inline: true },
+                        { name: 'channel', value: `<#${channel.id}>`, inline: true },
+                        { name: 'author', value: `<@${row.author_id}>`, inline: true },
+                        { name: 'reason', value: 'author no longer has Administrator' }
+                    ]
+                });
+                continue;
+            }
+            const { attachments, missing } = loadScheduledFiles(SCHEDULED_DIR, row.id, row.files);
+            if (!row.content && !attachments.length) {
+                await scheduledStore.markFailed(row.id, 'failed', missing.length ? `missing files: ${missing.join(', ')}` : 'empty payload');
+                cleanup();
+                logInBackground(guild, {
+                    title: 'scheduled message failed',
+                    kind: 'moderation',
+                    color: COLORS.danger,
+                    fields: [
+                        { name: 'id', value: `\`${row.id.slice(0, 8)}\``, inline: true },
+                        { name: 'channel', value: `<#${channel.id}>`, inline: true },
+                        { name: 'reason', value: missing.length ? `missing files: ${missing.join(', ')}` : 'empty payload' }
+                    ]
+                });
+                continue;
+            }
+            const wantsPing = /@(everyone|here)\b/.test(row.content || '');
+            const canPing = wantsPing && channel.permissionsFor(guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
+            let sent;
+            try {
+                sent = await channel.send({
+                    content: row.content || undefined,
+                    files: attachments,
+                    allowedMentions: { parse: canPing ? ['users', 'roles', 'everyone'] : ['users', 'roles'] }
+                });
+            } catch (err) {
+                await scheduledStore.markFailed(row.id, 'failed', err.message);
+                cleanup();
+                logInBackground(guild, {
+                    title: 'scheduled message failed',
+                    kind: 'moderation',
+                    color: COLORS.danger,
+                    fields: [
+                        { name: 'id', value: `\`${row.id.slice(0, 8)}\``, inline: true },
+                        { name: 'channel', value: `<#${channel.id}>`, inline: true },
+                        { name: 'reason', value: clip(err.message || 'send failed', 300) }
+                    ]
+                });
+                continue;
+            }
+            await scheduledStore.markSent(row.id, { messageId: sent.id, url: sent.url });
+            cleanup();
+            logInBackground(guild, {
+                title: overdueMs > 2 * 60 * 1000 ? 'scheduled message sent by okite (late)' : 'scheduled message sent by okite',
+                kind: 'moderation',
+                color: COLORS.info,
+                fields: [
+                    { name: 'id', value: `\`${row.id.slice(0, 8)}\``, inline: true },
+                    { name: 'channel', value: `<#${channel.id}>`, inline: true },
+                    { name: 'moderator', value: `<@${row.author_id}>`, inline: true },
+                    { name: 'message', value: row.content ? clip(row.content, 1000) : '' },
+                    { name: 'files', value: (row.files || []).map(describeAttachment).join('\n') },
+                    { name: 'missing files', value: missing.length ? missing.join(', ') : '' },
+                    { name: 'pinged', value: canPing ? (/@everyone\b/.test(row.content) ? '@everyone' : '@here') : '' },
+                    { name: 'link', value: sent.url }
+                ]
+            });
+        }
+    } finally {
+        scheduledSweepRunning = false;
+    }
+}
+
+function antiRaidRow(waveId, { paused = true, slowmodeActive = false, slowmodeSeconds = 15, canUnban = false, resumed = false, reverted = false, unbanned = false } = {}) {
+    const row = new ActionRowBuilder();
+    if (paused || resumed) {
+        row.addComponents(new ButtonBuilder().setCustomId(`ar:resume:${waveId}`).setLabel(resumed ? 'Invites Resumed' : 'Resume Invites').setStyle(ButtonStyle.Secondary).setDisabled(resumed));
+    }
+    if (slowmodeActive) {
+        row.addComponents(new ButtonBuilder().setCustomId(`ar:unslow:${waveId}`).setLabel('Revert Slowmode').setStyle(ButtonStyle.Secondary));
+    } else if (reverted) {
+        row.addComponents(new ButtonBuilder().setCustomId(`ar:unslow:${waveId}`).setLabel('Slowmode Reverted').setStyle(ButtonStyle.Secondary).setDisabled(true));
+    } else {
+        row.addComponents(new ButtonBuilder().setCustomId(`ar:slow:${waveId}`).setLabel(`Slowmode (${slowmodeSeconds}s)`).setStyle(ButtonStyle.Primary));
+    }
+    if (canUnban || unbanned) {
+        row.addComponents(new ButtonBuilder().setCustomId(`ar:unban:${waveId}`).setLabel(unbanned ? 'Wave Unbanned' : 'Unban Wave').setStyle(ButtonStyle.Danger).setDisabled(unbanned));
+    }
+    return row;
+}
+
+async function applyGuildSlowmode(guild, seconds, reason) {
+    const me = guild.members.me;
+    const backup = [];
+    for (const channel of guild.channels.cache.values()) {
+        if (channel.type !== ChannelType.GuildText) continue;
+        if (!channel.permissionsFor(me)?.has(PermissionFlagsBits.ManageChannels)) continue;
+        const prev = channel.rateLimitPerUser ?? 0;
+        if (prev === seconds) continue;
+        const ok = await channel.setRateLimitPerUser(seconds, reason).then(() => true).catch(() => false);
+        if (ok) backup.push({ id: channel.id, prev });
+    }
+    return backup;
+}
+
+async function revertGuildSlowmode(guild, backup, reason) {
+    let restored = 0;
+    for (const entry of backup) {
+        const channel = guild.channels.cache.get(entry.id) ?? await guild.channels.fetch(entry.id).catch(() => null);
+        if (!channel || typeof channel.setRateLimitPerUser !== 'function') continue;
+        const ok = await channel.setRateLimitPerUser(entry.prev, reason).then(() => true).catch(() => false);
+        if (ok) restored++;
+    }
+    return restored;
+}
+
+async function triggerAntiRaid(guild, guildCfg) {
+    if (antiRaidRunning.has(guild.id)) return;
+    const threshold = guildCfg.antiRaidThreshold ?? 4;
+    const windowMs = (guildCfg.antiRaidWindowSeconds ?? 60) * 1000;
+    const chainEnabled = guildCfg.antiRaidChainEnabled !== false;
+    const chainWindowMs = (guildCfg.antiRaidChainMinutes ?? 10) * 60_000;
+    const events = antiRaid.recentJoins(guild.id, Math.max(windowMs, chainWindowMs));
+    const wave = evaluateWave(events, { threshold, windowMs, chainEnabled, chainWindowMs });
+    if (!wave) return;
+
+    const freshIds = antiRaid.filterUnhandled(guild.id, wave.users);
+    if (!freshIds.length) return;
+
+    antiRaidRunning.add(guild.id);
+    try {
+        const allowed = new Set(guildCfg.joinGateAllowed || []);
+        const me = guild.members.me;
+        const eligible = [];
+        for (const id of freshIds) {
+            if (id === guild.ownerId || allowed.has(id) || id === client.user.id) continue;
+            const m = await guild.members.fetch(id).catch(() => null);
+            if (!m || m.user?.bot) continue;
+            if (m.permissions.has(PermissionFlagsBits.ManageMessages) || m.permissions.has(PermissionFlagsBits.ModerateMembers) || m.permissions.has(PermissionFlagsBits.KickMembers) || m.permissions.has(PermissionFlagsBits.BanMembers) || m.permissions.has(PermissionFlagsBits.Administrator)) continue;
+            if (me && m.roles.highest.position >= me.roles.highest.position) continue;
+            eligible.push(m);
+        }
+        if (!eligible.length) return;
+
+        antiRaid.markHandled(guild.id, eligible.map(m => m.id));
+        const targetSet = new Set(eligible.map(m => m.id));
+        const reason = `anti-raid: ${wave.summary.replace(/`/g, '')}`;
+        const banned = [];
+        const bannedRecords = [];
+        const failed = [];
+        for (const m of eligible) {
+            const ok = await guild.members.ban(m.id, { deleteMessageSeconds: 3600, reason: clip(reason, 500) }).then(() => true).catch(() => false);
+            if (ok) {
+                banned.push(m.id);
+                const inf = await createInfraction({
+                    guild_id: guild.id,
+                    target_user_id: m.id,
+                    moderator_id: client.user.id,
+                    action_type: 'ban',
+                    reason: clip(reason, 500),
+                    status: 'active'
+                }).catch(() => null);
+                bannedRecords.push({ member: m, infraction: inf });
+            } else {
+                failed.push(m.id);
+            }
+        }
+        if (bannedRecords.length <= 10) {
+            for (const { member: m, infraction: inf } of bannedRecords) {
+                logInBackground(guild, {
+                    title: inf ? `member banned: infraction #${inf.case_number}` : 'member banned',
+                    kind: 'moderation',
+                    color: COLORS.danger,
+                    fields: [
+                        { name: 'user', value: who(m.user ?? { id: m.id, username: m.id }), inline: true },
+                        { name: 'moderator', value: who(client.user), inline: true },
+                        { name: 'reason', value: clip(reason, 500) }
+                    ]
+                });
+            }
+        } else {
+            const lines = bannedRecords.map(({ member: m, infraction: inf }) => `${m.id} (${m.user?.username ?? 'unknown'})${inf ? ` - infraction #${inf.case_number}` : ''}`);
+            logInBackground(guild, {
+                title: `member banned (batch: ${bannedRecords.length})`,
+                kind: 'moderation',
+                color: COLORS.danger,
+                fields: [
+                    { name: 'moderator', value: who(client.user), inline: true },
+                    { name: 'banned', value: String(bannedRecords.length), inline: true },
+                    { name: 'reason', value: clip(reason, 500) }
+                ],
+                file: { name: `warden-bans-${Date.now()}.txt`, content: lines.join('\n') }
+            });
+        }
+
+        const pauseUntil = new Date(Date.now() + 86400e3);
+        const paused = await guild.editIncidentActions({ invitesDisabledUntil: pauseUntil }).then(() => true).catch(() => false);
+
+        const revoked = [];
+        const liveInvites = await guild.invites.fetch().catch(() => null);
+        if (liveInvites) {
+            const codeSet = new Set(wave.codes);
+            for (const inv of liveInvites.values()) {
+                if (guild.vanityURLCode && inv.code === guild.vanityURLCode) continue;
+                const byWave = inv.inviterId && targetSet.has(inv.inviterId);
+                if (!codeSet.has(inv.code) && !byWave) continue;
+                const ok = await inv.delete(clip(reason, 500)).then(() => true).catch(() => false);
+                if (ok) {
+                    revoked.push(inv.code);
+                    inviteTracker.onDelete(inv);
+                }
+            }
+        }
+
+        const autoSlow = guildCfg.antiRaidSlowmode >= 5 && guildCfg.antiRaidSlowmode <= 60 ? guildCfg.antiRaidSlowmode : 0;
+        const slowBackup = autoSlow ? await applyGuildSlowmode(guild, autoSlow, 'anti-raid slowmode') : [];
+        const btnSlow = autoSlow || 15;
+
+        const saved = antiRaid.saveWave({
+            guildId: guild.id,
+            kind: wave.kind,
+            summary: wave.summary,
+            userIds: eligible.map(m => m.id),
+            inviteCodes: wave.codes,
+            bannedIds: banned,
+            revokedCodes: revoked,
+            slowmodeBackup: slowBackup,
+            slowmodeSeconds: btnSlow,
+            invitesPausedUntil: paused ? pauseUntil.toISOString() : null
+        });
+
+        const waveId = saved?.id ?? 'unknown';
+        await loadPictureEmojis();
+        const facts = [
+            `> Safeguard: anti-raid`,
+            `> Trigger: ${wave.summary}`,
+            `> Banned: ${banned.length}${failed.length ? ` (${failed.length} failed)` : ''}`,
+            `> Invites: ${paused ? `paused until <t:${Math.floor(pauseUntil.getTime() / 1000)}:f>` : 'failed to pause (check Manage Server)'}`,
+            `> Revoked: ${revoked.length ? revoked.map(c => `\`${c}\``).join(', ') : 'none'}`,
+            `> Slowmode: ${slowBackup.length ? `${autoSlow}s across ${slowBackup.length} channels` : 'off'}`
+        ].join('\n');
+        const membersList = eligible.slice(0, 15).map(m => cardUser(m.user ?? { id: m.id, username: m.id }, m.id)).join('\n')
+            + (eligible.length > 15 ? `\n+${eligible.length - 15} more` : '');
+        const head = eventTitle('warden', 'Triggered Warden');
+        const raidBanner = await resolveBanner(guild.id, 'warden');
+        const container = new ContainerBuilder();
+        addBannerBlock(container, raidBanner);
+        container.addTextDisplayComponents(textBlock(head))
+            .addSeparatorComponents(divider());
+        containerHeader(container, facts, guild.iconURL?.({ size: 256 }) || okiteIcon());
+        container
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`Accounts (${eligible.length})\n${quoteBlock(clip(membersList, 1400))}`))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        const raidRow = antiRaidRow(waveId, {
+            paused,
+            slowmodeActive: slowBackup.length > 0,
+            slowmodeSeconds: btnSlow,
+            canUnban: banned.length > 0
+        });
+
+        const channel = await getLogChannel(guild, 'security');
+        if (channel) {
+            const pingRole = guildCfg.wardenAntiRaidPingModRole ? (guildCfg.modRoleId || null) : null;
+            await channel.send({
+                components: [container, raidRow],
+                flags: V2_FLAG,
+                ...(raidBanner ? { files: [raidBanner.file()] } : {}),
+                allowedMentions: pingRole ? { parse: [], roles: [pingRole] } : { parse: [] }
+            }).catch(err => console.error('anti-raid alert error:', err.message));
+        }
+    } finally {
+        antiRaidRunning.delete(guild.id);
+    }
+}
+
+async function handleAntiRaidButton(interaction) {
+    const [, action, waveId] = interaction.customId.split(':');
+    if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+        return interaction.reply({ content: 'requires **Manage Server**.', ephemeral: true });
+    }
+    if (action === 'unban' && !interaction.memberPermissions?.has(PermissionFlagsBits.BanMembers) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+        return interaction.reply({ content: 'requires **Ban Members**.', ephemeral: true });
+    }
+    const wave = antiRaid.getWave(waveId);
+    if (!wave || wave.guild_id !== interaction.guildId) return interaction.reply({ content: 'anti-raid wave not found.', ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+
+    const guild = interaction.guild;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id).catch(() => null) : null;
+    const slowSecs = wave.slowmode_seconds || cfg?.antiRaidSlowmode || 15;
+    let note = '';
+
+    if (action === 'resume') {
+        const ok = await guild.editIncidentActions({ invitesDisabledUntil: null }).then(() => true).catch(() => false);
+        if (!ok) return interaction.editReply('failed to resume invites. check bot permissions.');
+        antiRaid.updateWave(waveId, { invites_paused_until: null, status: 'lifted', lifted_at: new Date().toISOString() });
+        note = 'invites resumed.';
+        logInBackground(guild, { title: 'anti-raid lifted', kind: 'moderation', color: COLORS.good, fields: [{ name: 'moderator', value: who(interaction.user), inline: true }, { name: 'action', value: 'invites resumed', inline: true }] });
+    } else if (action === 'slow') {
+        const clamped = Math.min(60, Math.max(5, slowSecs));
+        const backup = await applyGuildSlowmode(guild, clamped, `anti-raid slowmode by ${interaction.user.username}`);
+        antiRaid.updateWave(waveId, { slowmode_backup: backup, slowmode_seconds: clamped });
+        note = `set **${clamped}s** slowmode across **${backup.length}** channels.`;
+        logInBackground(guild, { title: 'anti-raid lifted', kind: 'moderation', color: COLORS.info, fields: [{ name: 'moderator', value: who(interaction.user), inline: true }, { name: 'action', value: `slowmode ${clamped}s (${backup.length} channels)`, inline: true }] });
+    } else if (action === 'unslow') {
+        const restored = await revertGuildSlowmode(guild, wave.slowmode_backup, `anti-raid slowmode reverted by ${interaction.user.username}`);
+        antiRaid.updateWave(waveId, { slowmode_backup: [] });
+        note = `reverted slowmode on **${restored}** channels.`;
+        logInBackground(guild, { title: 'anti-raid lifted', kind: 'moderation', color: COLORS.good, fields: [{ name: 'moderator', value: who(interaction.user), inline: true }, { name: 'action', value: `slowmode reverted (${restored} channels)`, inline: true }] });
+    } else if (action === 'unban') {
+        let count = 0;
+        for (const id of wave.banned_ids) {
+            const ok = await guild.members.unban(id, `anti-raid wave ${waveId} unbanned by ${interaction.user.username}`).then(() => true).catch(() => false);
+            if (ok) count++;
+        }
+        antiRaid.updateWave(waveId, { banned_ids: [], status: 'unbanned' });
+        note = `unbanned **${count}** of **${wave.banned_ids.length}** users.`;
+        logInBackground(guild, { title: 'anti-raid wave unbanned', kind: 'moderation', color: COLORS.good, fields: [{ name: 'moderator', value: who(interaction.user), inline: true }, { name: 'unbanned', value: String(count), inline: true }] });
+    }
+
+    const updated = antiRaid.getWave(waveId);
+    if (interaction.message && updated) {
+        const prevIds = new Set();
+        for (const c of interaction.message.components) {
+            const walk = (n) => { if (n?.customId) prevIds.add(n.customId); n?.components?.forEach(walk); };
+            walk(c);
+        }
+        const row = antiRaidRow(waveId, {
+            paused: Boolean(updated.invites_paused_until),
+            resumed: action === 'resume' || (!updated.invites_paused_until && prevIds.has(`ar:resume:${waveId}`)),
+            slowmodeActive: updated.slowmode_backup.length > 0,
+            reverted: action === 'unslow' || (updated.slowmode_backup.length === 0 && prevIds.has(`ar:unslow:${waveId}`)),
+            slowmodeSeconds: updated.slowmode_seconds || slowSecs,
+            canUnban: updated.banned_ids.length > 0,
+            unbanned: action === 'unban' || (!updated.banned_ids.length && prevIds.has(`ar:unban:${waveId}`))
+        });
+        const nextComponents = interaction.message.components.map(c => {
+            const j = c.toJSON();
+            if (j.type === ComponentType.ActionRow && j.components?.some(b => b.custom_id?.startsWith('ar:'))) return row.toJSON();
+            if (Array.isArray(j.components)) {
+                j.components = j.components.map(child => child.type === ComponentType.ActionRow && child.components?.some(b => b.custom_id?.startsWith('ar:')) ? row.toJSON() : child);
+            }
+            return j;
+        });
+        await interaction.message.edit({ components: nextComponents }).catch(() => null);
+    }
+    return interaction.editReply(note);
+}
+
+async function canUseProxyMod(guild, member) {
+    if (!guild || !member) return false;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config;
+    if (!cfg?.antiNukeProxyMod || !cfg.modRoleId) return false;
+    if (!hasModRole(member, cfg.modRoleId)) return false;
+    return !antiNukeStore.getActiveForUser(guild.id, member.id);
+}
+
+async function isSealedLogChannel(guildId, channelId, perms) {
+    if (!guildId || !channelId) return false;
+    if (perms?.has?.(PermissionFlagsBits.Administrator)) return false;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guildId) : config;
+    return isProtectedChannel(channelId, cfg, Object.values(LOG_KINDS));
+}
+
+function isAdminOnlyChannel(channel) {
+    if (!channel?.guild) return false;
+    const target = channel.isThread?.() ? channel.parent : channel;
+    if (!target?.permissionsFor) return false;
+    const guild = target.guild;
+    const everyonePerms = target.permissionsFor(guild.roles.everyone);
+    if (!everyonePerms || everyonePerms.has(PermissionFlagsBits.ViewChannel)) return false;
+    const overwrites = target.permissionOverwrites?.cache;
+    if (!overwrites) return false;
+    for (const ow of overwrites.values()) {
+        if (!ow?.allow?.has?.(PermissionFlagsBits.ViewChannel)) continue;
+        if (ow.id === guild.id || ow.id === client.user?.id) continue;
+        if (ow.type === OverwriteType.Role) {
+            const role = guild.roles.cache.get(ow.id);
+            if (!role || role.managed) continue;
+            if (!role.permissions?.has?.(PermissionFlagsBits.Administrator)) return false;
+        } else if (ow.type === OverwriteType.Member) {
+            const member = guild.members.cache.get(ow.id);
+            if (!member || !member.permissions?.has?.(PermissionFlagsBits.Administrator)) return false;
+        }
+    }
+    return true;
+}
+
+const adminFetchAt = new Map();
+async function vanguardAdminUsers(guild, excludeIds = []) {
+    const exclude = new Set(excludeIds.filter(Boolean));
+    const seen = new Map();
+    if (guild.ownerId && !exclude.has(guild.ownerId)) {
+        const owner = await client.users.fetch(guild.ownerId).catch(() => null);
+        if (owner && !owner.bot) seen.set(owner.id, owner);
+    }
+    const needFetch = guild.members.cache.size < guild.memberCount && (Date.now() - (adminFetchAt.get(guild.id) || 0) > 10 * 60_000);
+    if (needFetch) {
+        adminFetchAt.set(guild.id, Date.now());
+        await guild.members.fetch().catch(() => null);
+    }
+    for (const m of guild.members.cache.values()) {
+        if (!m?.user || m.user.bot || exclude.has(m.id)) continue;
+        if (m.id === guild.ownerId || m.permissions?.has?.(PermissionFlagsBits.Administrator)) {
+            seen.set(m.id, m.user);
+        }
+    }
+    return [...seen.values()];
+}
+
+async function tripAntiNuke(guild, userId, action, { count, limit, windowSeconds, source }) {
+    const existing = antiNukeStore.getActiveForUser(guild.id, userId);
+    if (existing) return existing;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config;
+    const member = await guild.members.fetch(userId).catch(() => null);
+    const meTop = guild.members.me?.roles?.highest;
+    const hasUnremovableDestructive = Boolean(member && meTop && [...(member.roles?.cache?.values?.() ?? [])].some(r =>
+        r && r.id !== guild.id && !r.managed && r.position >= meTop.position && DESTRUCTIVE_FLAGS.some(f => r.permissions?.has?.(f))
+    ));
+    let removedRoles = [];
+    if (cfg?.antiNukeStripRoles !== false && member) {
+        removedRoles = removableRoles(member, guild, cfg?.modRoleId || null, DESTRUCTIVE_FLAGS);
+        if (removedRoles.length) {
+            await member.roles.remove(removedRoles, 'anti-nuke: threshold tripped').catch(err => {
+                console.error('anti-nuke role strip error:', err.message);
+                removedRoles = [];
+            });
+        }
+    }
+    const notifyOnly = hasUnremovableDestructive && removedRoles.length === 0;
+    const statusLabel = notifyOnly
+        ? 'notify-only (role above okite)'
+        : hasUnremovableDestructive
+            ? 'suspended (higher role above okite not stripped)'
+            : 'suspended';
+    const reason = `${action} threshold exceeded (${count}/${limit} in ${Math.round(windowSeconds / 60)}m)`;
+    const rec = notifyOnly ? null : antiNukeStore.create({
+        guild_id: guild.id,
+        user_id: userId,
+        reason,
+        action,
+        count,
+        limit_val: limit,
+        window_seconds: windowSeconds,
+        removed_roles: removedRoles,
+        source
+    });
+    const logChannel = await getLogChannel(guild, 'security').catch(() => null);
+    await loadPictureEmojis();
+    const modUser = member?.user ?? (await client.users.fetch(userId).catch(() => null));
+    const avatar = modUser?.displayAvatarURL?.({ size: 256 }) || okiteIcon();
+    const head = eventTitle('vanguard', 'Triggered Vanguard');
+    const facts = [
+        `> Safeguard: anti-nuke`,
+        `> Moderator: ${cardUser(modUser ?? { id: userId, username: userId }, userId)}`,
+        `> Trigger: ${action} (${count}/${limit} in ${Math.round(windowSeconds / 60)}m via \`${source}\`)`,
+        `> Roles stripped: ${removedRoles.length}`,
+        `> Status: ${statusLabel}`
+    ].join('\n');
+    const row = rec ? new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`an:restore:${rec.id}`).setLabel('Restore Access').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`an:keep:${rec.id}`).setLabel('Keep Suspended').setStyle(ButtonStyle.Danger)
+    ) : null;
+    const vgBanner = await resolveBanner(guild.id, 'vanguard');
+    const card = new ContainerBuilder();
+    addBannerBlock(card, vgBanner);
+    card.addTextDisplayComponents(textBlock(head))
+        .addSeparatorComponents(divider());
+    containerHeader(card, facts, avatar);
+    if (removedRoles.length) {
+        card.addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`Stripped Roles\n${quoteBlock(removedRoles.map(id => `<@&${id}>`).join(', '))}`));
+    }
+    card.addSeparatorComponents(divider())
+        .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+    if (logChannel) {
+        const ownerPing = guild.ownerId ? `<@${guild.ownerId}>` : '';
+        await logChannel.send({
+            flags: V2_FLAG,
+            components: [...(ownerPing ? [textBlock(ownerPing)] : []), card, ...(row ? [row] : [])],
+            ...(vgBanner ? { files: [vgBanner.file()] } : {}),
+            allowedMentions: guild.ownerId ? { parse: [], users: [guild.ownerId] } : { parse: [] }
+        }).catch(err => console.error('anti-nuke alert error:', err.message));
+    }
+    const adminRecipients = await vanguardAdminUsers(guild, [userId]);
+    for (const admin of adminRecipients) {
+        const ownerCard = new ContainerBuilder();
+        addBannerBlock(ownerCard, vgBanner);
+        ownerCard.addTextDisplayComponents(textBlock(head))
+            .addSeparatorComponents(divider());
+        containerHeader(ownerCard, `> Server: ${plainText(guild.name)}\n${facts}`, avatar);
+        if (removedRoles.length) {
+            ownerCard.addSeparatorComponents(divider())
+                .addTextDisplayComponents(textBlock(`Stripped Roles\n${quoteBlock(removedRoles.map(id => `<@&${id}>`).join(', '))}`));
+        }
+        ownerCard.addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        const showControls = row && (!cfg?.antiNukeIncludeAdmins || admin.id === guild.ownerId);
+        await admin.send({
+            flags: V2_FLAG,
+            components: [ownerCard, ...(showControls ? [row] : [])],
+            ...(vgBanner ? { files: [vgBanner.file()] } : {}),
+            allowedMentions: { parse: [] }
+        }).catch(() => null);
+    }
+    if (!notifyOnly && modUser && !modUser.bot) {
+        const modCard = new ContainerBuilder();
+        addBannerBlock(modCard, vgBanner);
+        modCard.addTextDisplayComponents(textBlock(eventTitle('vanguard', 'Triggered Vanguard')))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(quoteBlock(`Server: ${plainText(guild.name)}\nStatus: suspended (destructive roles stripped)`)))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`Reason:\n${quoteBlock(`exceeded ${action} limit (${count}/${limit} in ${Math.round(windowSeconds / 60)}m).`)}`))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(quoteBlock('contact the server owner to review.')))
+            .addSeparatorComponents(divider())
+            .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        await modUser.send({ flags: V2_FLAG, components: [modCard], ...(vgBanner ? { files: [vgBanner.file()] } : {}), allowedMentions: { parse: [] } }).catch(() => null);
+    }
+    return rec;
+}
+
+async function gateAntiNuke(interaction, action) {
+    const guild = interaction.guild;
+    const member = interaction.member;
+    if (!guild || !member) return null;
+    if (interaction.user.id === guild.ownerId) return null;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config;
+    if (!cfg?.antiNukeEnabled) return null;
+    if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) && !cfg.antiNukeIncludeAdmins) return null;
+    if (antiNukeStore.getActiveForUser(guild.id, interaction.user.id)) return 'access suspended. awaiting admin review.';
+    const windowMinutes = action === 'mute' ? (cfg.antiNukeMuteWindowMinutes || 30) : (cfg.antiNukeWindowMinutes || 10);
+    const limit = action === 'mute' ? (cfg.antiNukeMuteLimit || 10) : action === 'kick' ? (cfg.antiNukeKickLimit || 7) : (cfg.antiNukeBanLimit || 5);
+    const res = antiNukeTracker.check(guild.id, interaction.user.id, action, { limit, windowMs: windowMinutes * 60_000 });
+    if (res.ok) return null;
+    await tripAntiNuke(guild, interaction.user.id, res.bucket, { count: res.count, limit: res.limit, windowSeconds: windowMinutes * 60, source: 'proxy' });
+    return 'action blocked. threshold tripped — access suspended.';
+}
+
+async function recordAuditNuke(guild, executor, action) {
+    if (!guild || !executor || executor.bot || executor.id === client.user?.id || executor.id === guild.ownerId) return;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config;
+    if (!cfg?.antiNukeEnabled) return;
+    const member = await guild.members.fetch(executor.id).catch(() => null);
+    if (member?.permissions?.has(PermissionFlagsBits.Administrator) && !cfg.antiNukeIncludeAdmins) return;
+    const windowMinutes = (action === 'channel' || action === 'role' || action === 'chcreate' || action === 'rolecreate') ? 5 : action === 'mute' ? (cfg.antiNukeMuteWindowMinutes || 30) : (cfg.antiNukeWindowMinutes || 10);
+    const limit = action === 'channel' ? 2 : action === 'role' ? 2 : (action === 'chcreate' || action === 'rolecreate') ? (cfg.vanguardCreateLimit || DEFAULT_INTEGRITY.createLimit) : action === 'mute' ? (cfg.antiNukeMuteLimit || 10) : action === 'kick' ? (cfg.antiNukeKickLimit || 7) : (cfg.antiNukeBanLimit || 5);
+    const res = antiNukeTracker.check(guild.id, executor.id, action, { limit, windowMs: windowMinutes * 60_000 });
+    if (res.ok) return;
+    await tripAntiNuke(guild, executor.id, res.bucket, { count: res.count, limit: res.limit, windowSeconds: windowMinutes * 60, source: 'audit' });
+}
+
+async function restoreAntiNuke(guild, rec, byId) {
+    if (!rec) return { ok: false, message: 'record not found.' };
+    if (rec.status !== 'active') return { ok: false, message: `already ${rec.status}.` };
+    let restoredCount = 0;
+    if (rec.removed_roles?.length) {
+        const member = await guild.members.fetch(rec.user_id).catch(() => null);
+        if (member) {
+            const meTop = guild.members.me?.roles?.highest;
+            const valid = rec.removed_roles.filter(id => {
+                const role = guild.roles.cache.get(id);
+                return role && !role.managed && (!meTop || role.position < meTop.position);
+            });
+            if (valid.length) {
+                await member.roles.add(valid, 'anti-nuke: access restored').then(() => { restoredCount = valid.length; }).catch(err => console.error('anti-nuke restore error:', err.message));
+            }
+        }
+    }
+    antiNukeTracker.reset(guild.id, rec.user_id);
+    antiNukeStore.resolve(rec.id, 'restored', byId);
+    return { ok: true, message: restoredCount ? `access restored (${restoredCount} role${restoredCount === 1 ? '' : 's'} re-applied).` : 'access restored.' };
+}
+
+async function handleAntiNukeButton(interaction) {
+    const [, action, id] = interaction.customId.split(':');
+    const rec = antiNukeStore.get(id);
+    const guild = interaction.guild ?? (rec ? client.guilds.cache.get(rec.guild_id) : null);
+    if (!rec || !guild || (interaction.guildId && rec.guild_id !== interaction.guildId)) return interaction.reply({ content: 'record not found.', ephemeral: true });
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config;
+    const allowed = cfg?.antiNukeIncludeAdmins
+        ? interaction.user.id === guild.ownerId
+        : (interaction.user.id === guild.ownerId || interaction.memberPermissions?.has(PermissionFlagsBits.Administrator));
+    if (!allowed) return interaction.reply({ content: cfg?.antiNukeIncludeAdmins ? 'server owner only.' : 'admin required.', ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    let replyText;
+    if (action === 'restore') {
+        const result = await restoreAntiNuke(guild, rec, interaction.user.id);
+        replyText = result.message;
+    } else if (action === 'keep') {
+        if (rec.status !== 'active') return interaction.editReply(`already ${rec.status}.`);
+        antiNukeStore.resolve(rec.id, 'kept', interaction.user.id);
+        replyText = 'suspension confirmed.';
+    } else {
+        return interaction.editReply('unknown action.');
+    }
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`an:restore:${id}`).setLabel(action === 'restore' ? 'Access Restored' : 'Restore Access').setStyle(ButtonStyle.Success).setDisabled(true),
+        new ButtonBuilder().setCustomId(`an:keep:${id}`).setLabel(action === 'keep' ? 'Kept Suspended' : 'Keep Suspended').setStyle(ButtonStyle.Danger).setDisabled(true)
+    );
+    const updated = interaction.message.components.map(c => {
+        const j = c.toJSON();
+        if (j.type === ComponentType.ActionRow && j.components?.some(b => b.custom_id?.startsWith('an:'))) return row.toJSON();
+        if (c.type !== ComponentType.Container) return c;
+        j.components = j.components.map(child => child.type === ComponentType.ActionRow && child.components?.some(b => b.custom_id?.startsWith('an:')) ? row.toJSON() : child);
+        return new ContainerBuilder(j);
+    });
+    await interaction.message.edit({ components: updated }).catch(() => null);
+    return interaction.editReply(replyText);
+}
+
+async function runAntiNukeCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand?.() || 'status';
+    const current = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : null;
+    const save = async (patch) => {
+        if (process.env.MONGODB_URI) {
+            await Guild.findOneAndUpdate({ guildId: guild.id }, patch, { upsert: true, new: true });
+            guildConfigCache.delete(guild.id);
+        } else {
+            Object.assign(config, patch);
+            fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
+        }
+    };
+    if (sub === 'status') {
+        const cfg = current ?? config;
+        const active = antiNukeStore.listActive(guild.id);
+        const lines = [
+            `\`-\` enabled: **${cfg.antiNukeEnabled ? 'true' : 'false'}**`,
+            `\`-\` proxy-mod: **${cfg.antiNukeProxyMod ? 'on' : 'off'}**${cfg.modRoleId ? ` (<@&${cfg.modRoleId}>)` : ' (no modrole set)'}`,
+            `\`-\` strip roles: **${cfg.antiNukeStripRoles === false ? 'off' : 'on'}**`,
+            `\`-\` include admins: **${cfg.antiNukeIncludeAdmins ? 'on' : 'off'}** (below okite; above = notify-only)`,
+            `\`-\` limits: **${cfg.antiNukeBanLimit ?? 5}** bans / **${cfg.antiNukeKickLimit ?? 7}** kicks per **${cfg.antiNukeWindowMinutes ?? 10}m** | **${cfg.antiNukeMuteLimit ?? 10}** mutes per **${cfg.antiNukeMuteWindowMinutes ?? 30}m**`,
+            `\`-\` audit: **2** channel/role deletes per **5m**`,
+            `\`-\` suspended: **${active.length}**${active.length ? ` (${active.slice(0, 5).map(r => `<@${r.user_id}>`).join(', ')})` : ''}`
+        ];
+        return interaction.reply({ content: lines.join('\n'), ephemeral: true, allowedMentions: { parse: [] } });
+    }
+    if (sub === 'on' || sub === 'off') {
+        await save({ antiNukeEnabled: sub === 'on' });
+        return interaction.reply({ content: `anti-nuke: **${sub}**`, ephemeral: true });
+    }
+    if (sub === 'proxy') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await save({ antiNukeProxyMod: enabled });
+        return interaction.reply({ content: `proxy-mod: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'strip') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await save({ antiNukeStripRoles: enabled });
+        return interaction.reply({ content: `role stripping: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'includeadmins') {
+        if (interaction.user.id !== guild.ownerId) return interaction.reply({ content: 'server owner only.', ephemeral: true });
+        const enabled = interaction.options.getBoolean('enabled');
+        await save({ antiNukeIncludeAdmins: enabled });
+        return interaction.reply({ content: `anti-nuke include admins: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'limits') {
+        const patch = {};
+        const bans = interaction.options.getInteger('bans');
+        const kicks = interaction.options.getInteger('kicks');
+        const win = interaction.options.getInteger('window');
+        const mutes = interaction.options.getInteger('mutes');
+        const muteWin = interaction.options.getInteger('mutewindow');
+        if (bans !== null) patch.antiNukeBanLimit = bans;
+        if (kicks !== null) patch.antiNukeKickLimit = kicks;
+        if (win !== null) patch.antiNukeWindowMinutes = win;
+        if (mutes !== null) patch.antiNukeMuteLimit = mutes;
+        if (muteWin !== null) patch.antiNukeMuteWindowMinutes = muteWin;
+        if (!Object.keys(patch).length) return interaction.reply({ content: 'specify `bans`, `kicks`, `window`, `mutes` or `mutewindow`.', ephemeral: true });
+        await save(patch);
+        return interaction.reply({ content: 'anti-nuke limits updated.', ephemeral: true });
+    }
+    if (sub === 'restore') {
+        if (current?.antiNukeIncludeAdmins && interaction.user.id !== guild.ownerId) {
+            return interaction.reply({ content: 'server owner only.', ephemeral: true });
+        }
+        const user = interaction.options.getUser('user');
+        const rec = antiNukeStore.getActiveForUser(guild.id, user.id);
+        if (!rec) return interaction.reply({ content: 'no active suspension for that user.', ephemeral: true });
+        await interaction.deferReply({ ephemeral: true });
+        const result = await restoreAntiNuke(guild, rec, interaction.user.id);
+        return interaction.editReply(result.message);
+    }
+    return interaction.reply({ content: 'unknown subcommand.', ephemeral: true });
+}
+
+async function runAntiRaidCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand?.() || 'status';
+    const current = process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : null;
+    const save = async (patch) => {
+        await Guild.findOneAndUpdate({ guildId: guild.id }, patch, { upsert: true, new: true });
+        guildConfigCache.delete(guild.id);
+    };
+    if (sub === 'status') {
+        const cfg = current ?? {};
+        const wave = antiRaid.getLatestWave(guild.id);
+        const slowWave = antiRaid.getActiveSlowmodeWave(guild.id);
+        const lines = [
+            `\`-\` enabled: **${cfg.antiRaidEnabled ? 'true' : 'false'}**`,
+            `\`-\` threshold: **${cfg.antiRaidThreshold ?? 4}** joins in **${cfg.antiRaidWindowSeconds ?? 60}s** (same invite)`,
+            `\`-\` link-chain: **${cfg.antiRaidChainEnabled === false ? 'off' : 'on'}** (${cfg.antiRaidChainMinutes ?? 10}m window)`,
+            `\`-\` auto-slowmode: **${cfg.antiRaidSlowmode >= 5 ? `${cfg.antiRaidSlowmode}s` : 'off'}**`,
+            `\`-\` pingmodrole: **${cfg.wardenAntiRaidPingModRole ? 'on' : 'off'}**`,
+            ...(slowWave ? [`\`-\` active slowmode backup: **${slowWave.slowmode_backup.length} channels**`] : []),
+            ...(wave ? [`\`-\` last wave: \`${wave.id}\` (${wave.summary}) / <t:${unix(wave.created_at)}:R>`] : [])
+        ];
+        return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+    }
+    if (sub === 'on' || sub === 'off') {
+        await save({ antiRaidEnabled: sub === 'on' });
+        return interaction.reply({ content: `anti-raid **${sub}**`, ephemeral: true });
+    }
+    if (sub === 'threshold') {
+        const n = interaction.options.getInteger('joins');
+        await save({ antiRaidThreshold: n });
+        return interaction.reply({ content: `anti-raid threshold set to **${n}** joins.`, ephemeral: true });
+    }
+    if (sub === 'window') {
+        const n = interaction.options.getInteger('seconds');
+        await save({ antiRaidWindowSeconds: n });
+        return interaction.reply({ content: `anti-raid window set to **${n}s**.`, ephemeral: true });
+    }
+    if (sub === 'chain') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await save({ antiRaidChainEnabled: enabled });
+        return interaction.reply({ content: `anti-raid link-chain check **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'slowmode') {
+        const n = interaction.options.getInteger('seconds');
+        await save({ antiRaidSlowmode: n });
+        return interaction.reply({ content: n ? `anti-raid auto-slowmode set to **${n}s**.` : 'anti-raid auto-slowmode **off** (manual button still available).', ephemeral: true });
+    }
+    if (sub === 'pingmodrole') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await save({ wardenAntiRaidPingModRole: enabled });
+        return interaction.reply({ content: `anti-raid pingmodrole: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'lift') {
+        await interaction.deferReply({ ephemeral: true });
+        const resumed = await guild.editIncidentActions({ invitesDisabledUntil: null }).then(() => true).catch(() => false);
+        const slowWave = antiRaid.getActiveSlowmodeWave(guild.id);
+        let reverted = 0;
+        if (slowWave) {
+            reverted = await revertGuildSlowmode(guild, slowWave.slowmode_backup, `anti-raid lifted by ${interaction.user.username}`);
+            antiRaid.updateWave(slowWave.id, { slowmode_backup: [], status: 'lifted', lifted_at: new Date().toISOString() });
+        }
+        const latest = antiRaid.getLatestWave(guild.id);
+        if (latest && latest.invites_paused_until) antiRaid.updateWave(latest.id, { invites_paused_until: null, status: 'lifted', lifted_at: new Date().toISOString() });
+        logInBackground(guild, { title: 'anti-raid lifted', kind: 'moderation', color: COLORS.good, fields: [{ name: 'moderator', value: who(interaction.user), inline: true }, { name: 'invites resumed', value: resumed ? 'yes' : 'failed', inline: true }, { name: 'slowmode reverted', value: `${reverted} channels`, inline: true }] });
+        return interaction.editReply(`anti-raid lifted. invites: **${resumed ? 'resumed' : 'failed'}**; slowmode reverted on **${reverted}** channels.`);
+    }
+    return null;
+}
+
+function renderInviteSource(guild, user, row) {
+    const head = `${plainText(user.globalName ?? user.username)}\n-# ${plainText(user.username)} / \`${user.id}\``;
+    const container = containerHeader(new ContainerBuilder(), head, user.displayAvatarURL?.({ size: 256 }) || okiteIcon());
+    if (!row) {
+        container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('no invite record stored for this user.'));
+        return { components: [container], flags: V2_FLAG | MessageFlags.Ephemeral, allowedMentions: { parse: [] } };
+    }
+    const lines = [
+        `\`-\` invited by: ${inviteTracker.formatInviter(row)}`,
+        ...(inviteTracker.formatInviteCode(row) ? [`\`-\` invite: ${inviteTracker.formatInviteCode(row)}`] : []),
+        `\`-\` joined: <t:${unix(row.joined_at)}:f> (<t:${unix(row.joined_at)}:R>)`,
+        ...(row.left_at ? [`\`-\` left: <t:${unix(row.left_at)}:f> (<t:${unix(row.left_at)}:R>)`] : [])
+    ];
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(lines.join('\n')));
+    return { components: [container], flags: V2_FLAG | MessageFlags.Ephemeral, allowedMentions: { parse: [] } };
+}
+
+function runInvitesCommand(interaction) {
+    const sub = interaction.options.getSubcommand?.() || 'user';
+    const guild = interaction.guild;
+    if (sub === 'leaderboard') {
+        const rows = inviteTracker.getLeaderboard(guild.id, 10);
+        const container = new ContainerBuilder().addTextDisplayComponents(textBlock('top inviters'));
+        if (!rows.length) {
+            container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock('no tracked invites yet.'));
+        } else {
+            const lines = rows.map((r, i) => `\`${String(i + 1).padStart(2, ' ')}.\` ${inviteTracker.formatInviter(r)}: **${r.net}** net (\`${r.joins}\` joins / \`${r.left}\` left)`);
+            container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(lines.join('\n')));
+        }
+        return interaction.reply({ components: [container], flags: V2_FLAG | MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    const user = interaction.options.getUser('user') ?? interaction.user;
+    const joinRow = inviteTracker.getJoinSource(guild.id, user.id);
+    if (sub === 'source') return interaction.reply(renderInviteSource(guild, user, joinRow));
+    const stats = inviteTracker.getStats(guild.id, user.id);
+    const head = `${plainText(user.globalName ?? user.username)}\n-# ${plainText(user.username)} / \`${user.id}\``;
+    const container = containerHeader(new ContainerBuilder(), head, user.displayAvatarURL?.({ size: 256 }) || okiteIcon());
+    const lines = [
+        `\`-\` invites: **${stats.net}** net (\`${stats.joins}\` joins / \`${stats.left}\` left)`,
+        joinRow
+            ? `\`-\` joined via: ${inviteTracker.formatInviter(joinRow)}${inviteTracker.formatInviteCode(joinRow) ? ` (${inviteTracker.formatInviteCode(joinRow)})` : ''}`
+            : '`-\` joined via: no record stored'
+    ];
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(lines.join('\n')));
+    return interaction.reply({ components: [container], flags: V2_FLAG | MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+}
 
 const greeted = new Map();
 const GREET_COOLDOWN_MS = 5000;
 const GREETING = /^(?:(?:h+i+)+|(?:h+e+y+)+|he+y+a+|hi+y+a+|h+e+l+o+|ha+l+o+|y+o+|su+p+|wa+s+u+p+|wh?a+t+s+u+p+|ho+w+d+y+|ho+l+a+|na+ma+s+te+|o+i+|gm+|ello+)(?![a-z0-9])/i;
 
+const EVERYDAY_GREETINGS = [
+    'what now',
+    'make it quick',
+    'speak',
+    'log off',
+    'yeah?',
+    'hello (derogatory)',
+    'go outside',
+    'no.',
+    'ok?',
+    'talk',
+    'why',
+    '\\*slur\\*',
+    'go talk to your family',
+    'wrap it up',
+    'don\'t',
+    'ew',
+    'new year?',
+    '2027 btw'
+];
+let greetBag = [];
+let lastGreeting = null;
+
+function nextGreeting() {
+    if (!greetBag.length) {
+        const pool = [...EVERYDAY_GREETINGS];
+        for (let i = pool.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [pool[i], pool[j]] = [pool[j], pool[i]];
+        }
+        if (pool.length > 1 && pool[pool.length - 1] === lastGreeting) {
+            [pool[0], pool[pool.length - 1]] = [pool[pool.length - 1], pool[0]];
+        }
+        greetBag = pool;
+    }
+    lastGreeting = greetBag.pop();
+    return lastGreeting;
+}
+
 async function greet(message) {
     const me = client.user?.id;
     if (!me) return false;
     const text = String(message.content || '').trim();
-    const lead = text.match(new RegExp(`^<@!?${me}>\\s*`));
-    const rest = lead ? text.slice(lead[0].length) : text;
-    const replyToMe = Boolean(message.reference?.messageId) && message.mentions?.repliedUser?.id === me;
-    const sayHi = GREETING.test(rest) && (lead || replyToMe);
-    const bare = lead && !rest;
-    if (!sayHi && !bare) return false;
+    const explicitMention = new RegExp(`<@!?${me}>`).test(text);
+    if (!explicitMention) return false;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(message.guildId).catch(() => null) : config;
+    if (cfg?.responsesEnabled === false) return false;
+    const prefix = await getPrefix(message.guildId).catch(() => defaultPrefix());
+    if (prefix && text.startsWith(prefix)) return false;
     const last = greeted.get(message.author.id) ?? 0;
     if (Date.now() - last < GREET_COOLDOWN_MS) return true;
     greeted.set(message.author.id, Date.now());
     setTimeout(() => greeted.delete(message.author.id), GREET_COOLDOWN_MS).unref();
-    const prefix = await getPrefix(message.guildId).catch(() => defaultPrefix());
-    await message.reply({ content: bare ? `hi lol\n-# \`${prefix}help\` or \`/help\` btw` : 'hi lol', allowedMentions: { parse: [], repliedUser: false } });
+    const bare = new RegExp(`^<@!?${me}>$`).test(text);
+    const replyText = nextGreeting();
+    await message.reply({ content: bare ? `${replyText}\n-# \`${prefix}help\` or \`/help\` btw` : replyText, allowedMentions: { parse: [], repliedUser: false } });
     return true;
 }
 
@@ -9301,7 +12827,8 @@ client.on(Events.MessageCreate, safe(async (message) => {
     if (!isStaff(message.member)) {
         await indexing;
         const handled = await checkHoneypot(message).catch(err => { console.error('honeypot error:', err.message); return false; })
-            || await checkCompromised(message).catch(err => { console.error('watchdog error:', err.message); return false; });
+            || await checkCompromised(message).catch(err => { console.error('watchdog error:', err.message); return false; })
+            || await checkSentinelMessage(message).catch(err => { console.error('sentinel error:', err.message); return false; });
         if (handled) return;
     }
     if (await greet(message).catch(err => { console.error('greeting error:', err.message); return false; })) return;
@@ -9326,20 +12853,22 @@ client.on(Events.GuildBanAdd, safe(async (ban) => {
 
 async function handleOutsideBan(ban, settle) {
     const entry = await findExecutor(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id);
+    if (entry?.executor) recordAuditNuke(ban.guild, entry.executor, 'ban').catch(() => null);
     const reason = entry?.reason || ban.reason;
     const moderatorId = entry?.executor?.id || client.user.id;
+    const guildCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(ban.guild.id).catch(() => null) : config;
 
-    const infraction = await createInfraction({
+    const infraction = guildCfg?.nativeBanInfractions !== false ? await createInfraction({
         guild_id: ban.guild.id,
         target_user_id: ban.user.id,
         moderator_id: moderatorId,
         rule_id: null,
         rule_text_snapshot: reason || 'banned (no reason given)',
         action_type: 'ban'
-    });
+    }) : null;
     settle();
 
-    await sendLog(ban.guild, {
+    const banLog = await sendLog(ban.guild, {
         title: infraction ? `member banned: infraction #${infraction.case_number}` : 'member banned',
         kind: 'moderation',
         color: COLORS.danger,
@@ -9351,7 +12880,7 @@ async function handleOutsideBan(ban, settle) {
     });
 
     if (infraction && database) {
-        await runBanSnapshot({ guild: ban.guild, target: ban.user, infraction, moderatorId, deleteAfter: false });
+        await runBanSnapshot({ guild: ban.guild, target: ban.user, infraction, banLog, moderatorId, deleteAfter: false });
     }
 }
 
@@ -9361,6 +12890,10 @@ client.on(Events.GuildBanRemove, safe(async (ban) => {
     await recentBans.get(key)?.settled;
     const softbanned = await convertQuickBanToSoftban(ban.guild.id, ban.user.id);
     const entry = await findExecutor(ban.guild, AuditLogEvent.MemberBanRemove, ban.user.id);
+    if (!softbanned) {
+        endPunishments(ban.guild.id, ban.user.id, 'ban').catch(() => null);
+        if (entry?.executor) recordAuditNuke(ban.guild, entry.executor, 'ban').catch(() => null);
+    }
     if (softbanned) {
         return sendLog(ban.guild, {
             title: `member softbanned: infraction #${softbanned.case_number}`,
@@ -9414,8 +12947,8 @@ client.on(Events.UserUpdate, safe(async (oldUser, newUser) => {
     const guilds = [...client.guilds.cache.values()].filter(g => g.members.cache.has(newUser.id));
     if (!guilds.length) return;
     const [before, after] = await Promise.all([
-        oldUser.avatar ? keepPicture(oldUser.displayAvatarURL({ size: 256 }), 'before') : null,
-        keepPicture(newUser.displayAvatarURL({ size: 256 }), 'after')
+        keepPicture(oldUser.displayAvatarURL({ extension: 'png', size: 256, forceStatic: true }), 'before'),
+        keepPicture(newUser.displayAvatarURL({ extension: 'png', size: 256, forceStatic: true }), 'after')
     ]);
     for (const guild of guilds) {
         await sendLog(guild, {
@@ -9436,8 +12969,8 @@ client.on(Events.UserUpdate, safe(async (oldUser, newUser) => {
 client.on(Events.GuildMemberUpdate, safe(async (oldMember, newMember) => {
     if (!oldMember.partial && oldMember.avatar !== newMember.avatar) {
         const [before, after] = await Promise.all([
-            oldMember.avatar ? keepPicture(oldMember.avatarURL({ size: 256 }), 'before') : null,
-            newMember.avatar ? keepPicture(newMember.avatarURL({ size: 256 }), 'after') : null
+            keepPicture(oldMember.displayAvatarURL({ extension: 'png', size: 256, forceStatic: true }), 'before'),
+            keepPicture(newMember.displayAvatarURL({ extension: 'png', size: 256, forceStatic: true }), 'after')
         ]);
         logInBackground(newMember.guild, {
             title: newMember.avatar ? 'server avatar changed' : 'server avatar removed',
@@ -9449,34 +12982,90 @@ client.on(Events.GuildMemberUpdate, safe(async (oldMember, newMember) => {
             fields: [{ name: 'user', value: who(newMember.user), inline: true }]
         });
     }
+    if (!oldMember.partial && oldMember.pending && !newMember.pending) {
+        const pendingCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(newMember.guild.id).catch(() => null) : null;
+        if (pendingCfg?.autoRoleEnabled) applyAutoRoles(newMember, pendingCfg).catch(err => console.error('autorole screening error:', err.message));
+    }
     if (!oldMember.partial && oldMember.communicationDisabledUntilTimestamp > Date.now() && !(newMember.communicationDisabledUntilTimestamp > Date.now())) {
         endPunishments(newMember.guild.id, newMember.id, 'mute').catch(() => null);
     }
 
     const found = await readMemberChange(oldMember, newMember);
     if (!found.added.length && !found.removed.length && !found.displayName && !found.timeout) return;
-    if (found.timeout && !found.added.length && !found.removed.length && !found.displayName && found.updateEntry?.executor?.id === client.user.id) return;
+    if (found.timeout) {
+        const hasTimeoutChange = found.updateEntry?.changes?.some(c => c.key === 'communication_disabled_until');
+        if (!hasTimeoutChange) found.updateEntry = await findExecutor(newMember.guild, AuditLogEvent.MemberUpdate, newMember.id, { limit: 10, changeKey: 'communication_disabled_until' });
+        if (!found.updateEntry) {
+            for (const wait of [400, 900]) {
+                await new Promise(r => setTimeout(r, wait));
+                found.updateEntry = await findExecutor(newMember.guild, AuditLogEvent.MemberUpdate, newMember.id, { limit: 10, changeKey: 'communication_disabled_until' });
+                if (found.updateEntry) break;
+                if (found.timeout.until) {
+                    const autoEntry = await findExecutor(newMember.guild, AuditLogEvent.AutoModerationUserCommunicationDisabled, newMember.id, { limit: 10 });
+                    if (autoEntry) {
+                        found.updateEntry = autoEntry;
+                        found.isAutoMod = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const timeoutOnly = Boolean(found.timeout && !found.added.length && !found.removed.length && !found.displayName);
+    if (timeoutOnly && !found.isAutoMod && found.updateEntry?.executor?.id === client.user.id) return;
+
+    let muteInfraction = null;
+    if (found.timeout?.until && found.timeout.until.getTime() > Date.now() && !found.isAutoMod && found.updateEntry?.executor && found.updateEntry.executor.id !== client.user?.id) {
+        recordAuditNuke(newMember.guild, found.updateEntry.executor, 'mute').catch(() => null);
+        const guildCfg = process.env.MONGODB_URI ? await getCachedGuildConfig(newMember.guild.id).catch(() => null) : config;
+        if (guildCfg?.nativeMuteInfractions) {
+            const ms = Math.max(1000, found.timeout.until.getTime() - (found.updateEntry.createdTimestamp ?? Date.now()));
+            muteInfraction = await createInfraction({
+                guild_id: newMember.guild.id,
+                target_user_id: newMember.id,
+                moderator_id: found.updateEntry.executor.id,
+                rule_id: null,
+                rule_text_snapshot: found.updateEntry.reason || 'timed out (no reason given)',
+                action_type: 'mute',
+                duration: formatDuration(ms),
+                expires_at: found.timeout.until.toISOString()
+            }).catch(() => null);
+        }
+    }
 
     const kinds = [found.displayName && 'display-name', (found.added.length || found.removed.length) && 'roles', found.timeout && 'timeout'].filter(Boolean);
-    const executor = (found.updateEntry || found.roleEntry)?.executor;
+    const executor = found.isAutoMod ? null : (found.updateEntry || found.roleEntry)?.executor;
     const fields = [{ name: 'user', value: who(newMember.user), inline: true }];
-    if (!executor && !(found.roleEntry || found.updateEntry)) fields.push({ name: 'moderator', value: 'unknown', inline: true });
+    if (found.isAutoMod) fields.push({ name: 'moderator', value: 'AutoMod', inline: true });
+    else if (!executor && !(found.roleEntry || found.updateEntry)) fields.push({ name: 'moderator', value: 'unknown', inline: true });
     else if (executor && executor.id !== newMember.id) fields.push({ name: 'moderator', value: who(executor), inline: true });
     const mention = (ids) => ids.map(id => `<@&${id}>`).join(', ');
     if (found.added.length) fields.push({ name: 'role(s) added', value: mention(found.added) });
     if (found.removed.length) fields.push({ name: 'role(s) removed', value: mention(found.removed) });
-    if (found.displayName) fields.push({ name: 'display-name', value: `${found.displayName.from ?? '*(none)*'} → ${found.displayName.to ?? '*(none)*'}` });
+    if (found.displayName) fields.push({ name: 'before', value: found.displayName.from ?? '*(none)*' }, { name: 'after', value: found.displayName.to ?? '*(none)*' });
     if (found.timeout) {
-        fields.push({ name: 'timeout', value: found.timeout.until ? `until ${found.timeout.until.toISOString()}` : 'removed' });
+        if (found.timeout.until) {
+            const rawMs = Math.max(1000, found.timeout.until.getTime() - (found.updateEntry?.createdTimestamp ?? Date.now()));
+            const snap = [60_000, 300_000, 600_000, 3_600_000, 86_400_000, 604_800_000].find(p => Math.abs(rawMs - p) <= 3000);
+            fields.push({ name: 'duration', value: formatDuration(snap ?? rawMs), inline: true });
+        }
+        fields.push({ name: 'timeout', value: found.timeout.until ? `until <t:${Math.floor(found.timeout.until.getTime() / 1000)}:f> (<t:${Math.floor(found.timeout.until.getTime() / 1000)}:R>)` : 'removed' });
         if (found.updateEntry?.reason) fields.push({ name: 'reason', value: found.updateEntry.reason });
     }
 
-    await sendLog(newMember.guild, { title: `member updated: ${kinds.join(', ')}`, kind: 'members', color: COLORS.action, fields });
+    const logTitle = timeoutOnly ? (found.timeout.until ? `member timed out${muteInfraction ? `: infraction #${muteInfraction.case_number}` : ''}` : 'timeout removed') : `member updated: ${kinds.join(', ')}`;
+    const logKind = timeoutOnly ? 'moderation' : 'members';
+    const logColor = timeoutOnly ? (found.timeout.until ? COLORS.danger : COLORS.good) : COLORS.action;
+    await sendLog(newMember.guild, { title: logTitle, kind: logKind, color: logColor, fields });
 }));
 
 client.on(Events.ChannelCreate, safe(async (channel) => {
     if (!channel.guild) return;
     const entry = await findExecutor(channel.guild, AuditLogEvent.ChannelCreate, channel.id);
+    if (entry?.executor) {
+        const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(channel.guild.id).catch(() => null) : config;
+        if (cfg?.vanguardIntegrityEnabled) recordAuditNuke(channel.guild, entry.executor, 'chcreate').catch(() => null);
+    }
     await sendLog(channel.guild, {
         title: 'channel created',
         kind: 'server',
@@ -9491,6 +13080,7 @@ client.on(Events.ChannelCreate, safe(async (channel) => {
 client.on(Events.ChannelDelete, safe(async (channel) => {
     if (!channel.guild) return;
     const entry = await findExecutor(channel.guild, AuditLogEvent.ChannelDelete, channel.id);
+    if (entry?.executor) recordAuditNuke(channel.guild, entry.executor, 'channel').catch(() => null);
     await sendLog(channel.guild, {
         title: 'channel deleted',
         kind: 'server',
@@ -9504,6 +13094,10 @@ client.on(Events.ChannelDelete, safe(async (channel) => {
 
 client.on(Events.GuildRoleCreate, safe(async (role) => {
     const entry = await findExecutor(role.guild, AuditLogEvent.RoleCreate, role.id);
+    if (entry?.executor) {
+        const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(role.guild.id).catch(() => null) : config;
+        if (cfg?.vanguardIntegrityEnabled) recordAuditNuke(role.guild, entry.executor, 'rolecreate').catch(() => null);
+    }
     await sendLog(role.guild, {
         title: 'role created',
         kind: 'server',
@@ -9517,6 +13111,7 @@ client.on(Events.GuildRoleCreate, safe(async (role) => {
 
 client.on(Events.GuildRoleDelete, safe(async (role) => {
     const entry = await findExecutor(role.guild, AuditLogEvent.RoleDelete, role.id);
+    if (entry?.executor) recordAuditNuke(role.guild, entry.executor, 'role').catch(() => null);
     await sendLog(role.guild, {
         title: 'role deleted',
         kind: 'server',
@@ -9531,6 +13126,14 @@ client.on(Events.GuildRoleDelete, safe(async (role) => {
 client.on(Events.VoiceStateUpdate, safe(async (oldState, newState) => {
     if (oldState.channelId === newState.channelId) return;
     if (newState.member?.user.bot) return;
+    if (newState.member) warmAvatars(newState.member.user, newState.member);
+    if (!oldState.channelId && newState.channelId && newState.member && !isStaff(newState.member)) {
+        const sCfg = await sentinelCfg(newState.guild.id);
+        if (sCfg.enabled) {
+            const hit = sentinelTracker.checkVoiceJoin(newState.guild.id, newState.member.id, sCfg);
+            if (hit) punishSentinel(newState.guild, newState.member, hit, sCfg, null).catch(() => null);
+        }
+    }
 
     const from = oldState.channelId ? `<#${oldState.channelId}>` : null;
     const to = newState.channelId ? `<#${newState.channelId}>` : null;
@@ -9545,6 +13148,1049 @@ client.on(Events.VoiceStateUpdate, safe(async (oldState, newState) => {
         ]
     });
 }));
+
+async function saveGuildPatch(guildId, patch) {
+    if (process.env.MONGODB_URI) {
+        await Guild.findOneAndUpdate({ guildId }, patch, { upsert: true, new: true });
+        guildConfigCache.delete(guildId);
+    } else {
+        Object.assign(config, patch);
+        fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
+    }
+}
+
+async function sentinelCfg(guildId) {
+    const src = process.env.MONGODB_URI ? await getCachedGuildConfig(guildId).catch(() => null) : config;
+    return {
+        enabled: Boolean(src?.sentinelEnabled),
+        floodCount: src?.sentinelFloodCount ?? DEFAULT_SENTINEL.floodCount,
+        floodSeconds: src?.sentinelFloodSeconds ?? DEFAULT_SENTINEL.floodSeconds,
+        dupCount: src?.sentinelDupCount ?? DEFAULT_SENTINEL.dupCount,
+        dupSeconds: src?.sentinelDupSeconds ?? DEFAULT_SENTINEL.dupSeconds,
+        dupMinLength: src?.sentinelDupMinLength ?? DEFAULT_SENTINEL.dupMinLength,
+        mentionLimit: src?.sentinelMentionLimit ?? DEFAULT_SENTINEL.mentionLimit,
+        newlineLimit: src?.sentinelNewlineLimit ?? DEFAULT_SENTINEL.newlineLimit,
+        charLimit: src?.sentinelCharLimit ?? DEFAULT_SENTINEL.charLimit,
+        blockFiles: src?.sentinelBlockFiles !== false,
+        threadLimit: src?.sentinelThreadLimit ?? DEFAULT_SENTINEL.threadLimit,
+        vcJoinLimit: src?.sentinelVcJoinLimit ?? DEFAULT_SENTINEL.vcJoinLimit,
+        action: src?.sentinelAction || DEFAULT_SENTINEL.action,
+        muteDuration: src?.sentinelMute || DEFAULT_SENTINEL.muteDuration,
+        pingModRole: Boolean(src?.sentinelPingModRole),
+        modRoleId: src?.modRoleId || null
+    };
+}
+
+async function punishSentinel(guild, member, hit, cfg, channelId) {
+    const user = member?.user;
+    if (!user || user.bot) return;
+    const action = ['warn', 'mute', 'kick', 'softban'].includes(cfg.action) ? cfg.action : 'mute';
+    const dur = parseDuration(cfg.muteDuration) || parseDuration('10m');
+    const key = `${guild.id}:${user.id}`;
+    const reason = `sentinel: ${hit.reason}`;
+    let result = 'flagged';
+    if (action === 'warn') {
+        result = 'warned';
+    } else if (action === 'mute') {
+        const ok = member.moderatable && await member.timeout(Math.min(dur.ms, MAX_TIMEOUT_MS), reason).then(() => true).catch(() => false);
+        result = ok ? `muted for ${dur.label}` : 'mute failed (role hierarchy / permission)';
+    } else if (action === 'kick') {
+        botKicks.add(key);
+        const ok = member.kickable && await member.kick(reason).then(() => true).catch(() => false);
+        setTimeout(() => botKicks.delete(key), 30000).unref();
+        result = ok ? 'kicked' : 'kick failed (role hierarchy / permission)';
+    } else if (action === 'softban') {
+        botBans.add(key);
+        botUnbans.add(key);
+        const ok = member.bannable && await guild.members.ban(user.id, { deleteMessageSeconds: 3600, reason }).then(() => true).catch(() => false);
+        if (ok) await guild.members.unban(user.id, 'sentinel softban lift').catch(() => null);
+        setTimeout(() => { botBans.delete(key); botUnbans.delete(key); }, 30000).unref();
+        result = ok ? 'softbanned' : 'softban failed (role hierarchy / permission)';
+    }
+    const entries = Array.isArray(hit.entries) ? hit.entries : [];
+    const payloadText = entries.length
+        ? (hit.kind === 'flood'
+            ? entries.slice(0, 5).map(e => e.content || (e.files?.length ? `[file: ${e.files.join(', ')}]` : '[empty]')).join('\n')
+            : (entries[entries.length - 1].content || ''))
+        : '';
+    const allFiles = [...new Set(entries.flatMap(e => e.files || []))];
+    const inf = await createInfraction({
+        guild_id: guild.id,
+        target_user_id: user.id,
+        moderator_id: client.user.id,
+        rule_id: null,
+        rule_text_snapshot: reason,
+        action_type: action,
+        message_content: payloadText ? clip(payloadText, 1000) : null,
+        ...(action === 'mute' ? durationColumns(dur) : {})
+    }).catch(() => null);
+    await dmUser({
+        guild,
+        user,
+        action,
+        title: 'Triggered Sentinel',
+        icon: 'sentinel',
+        reason: hit.reason,
+        duration: action === 'mute' ? dur : undefined,
+        infraction: inf
+    }).catch(() => null);
+    const channelName = channelId ? (guild.channels.cache.get(channelId)?.name || channelId) : null;
+    const transcript = entries.length ? {
+        name: `sentinel-${inf ? inf.case_number : Date.now()}-${user.id}.txt`,
+        content: [
+            `Triggered Sentinel${inf ? `: infraction #${inf.case_number}` : ''}`,
+            `Server: ${guild.name} (${guild.id})`,
+            `User: ${user.username} (${user.id})`,
+            ...(channelId ? [`Channel: #${channelName} (${channelId})`] : []),
+            `Safeguard: ${hit.kind}`,
+            `Trigger: ${hit.reason}`,
+            `Action: ${result}`,
+            `Captured: ${entries.length} message${entries.length === 1 ? '' : 's'}`,
+            '',
+            ...entries.map(e => {
+                const ts = new Date(e.at || Date.now()).toISOString();
+                const parts = [`[${ts}] (${e.id})`];
+                parts.push(e.content ? e.content : '[no text]');
+                if (e.files?.length) parts.push(`Files: ${e.files.join(', ')}`);
+                return parts.join('\n');
+            })
+        ].join('\n')
+    } : undefined;
+    logInBackground(guild, {
+        title: `Triggered Sentinel${inf ? `: infraction #${inf.case_number}` : ''}`,
+        kind: 'security',
+        bannerLayer: 'sentinel',
+        color: COLORS.danger,
+        pingRole: cfg.pingModRole ? (cfg.modRoleId || null) : null,
+        ...(transcript ? { file: transcript } : {}),
+        fields: [
+            { name: 'safeguard', value: hit.kind, inline: true },
+            { name: 'user', value: who(user), inline: true },
+            ...(channelId ? [{ name: 'channel', value: `<#${channelId}>`, inline: true }] : []),
+            { name: 'action', value: result, inline: true },
+            { name: 'trigger', value: hit.reason },
+            ...(payloadText ? [{ name: 'payload', value: clip(payloadText, 500), code: true }] : []),
+            ...(allFiles.length ? [{ name: 'files', value: clip(allFiles.join('\n'), 500) }] : [])
+        ]
+    });
+}
+
+async function checkSentinelMessage(message) {
+    const cfg = await sentinelCfg(message.guildId);
+    if (!cfg.enabled) return false;
+    const hit = sentinelTracker.checkMessage(message, cfg);
+    if (!hit) return false;
+    if (hit.kind === 'cooldown') {
+        suppressedDeletes.add(message.id);
+        message.delete().catch(() => null);
+        return true;
+    }
+    for (const id of hit.ids || [message.id]) {
+        suppressedDeletes.add(id);
+        message.channel?.messages?.delete?.(id).catch(() => null);
+    }
+    await punishSentinel(message.guild, message.member, hit, cfg, message.channelId);
+    return true;
+}
+
+async function alertWardenVelocity(guild, hit, cfg) {
+    const summary = hit.kind === 'velocity'
+        ? `${hit.count} unique joins in ${hit.windowSeconds}s (global)`
+        : `<@${hit.userId}> rejoined ${hit.count}x in ${hit.churnMinutes}m`;
+    const body = hit.kind === 'velocity'
+        ? `Accounts (${hit.users.length})\n${quoteBlock(hit.users.slice(0, 15).map(id => `<@${id}> (\`${id}\`)`).join('\n') + (hit.users.length > 15 ? `\n+${hit.users.length - 15} more` : ''))}`
+        : `Account\n${quoteBlock(`<@${hit.userId}> (\`${hit.userId}\`)`)}`;
+    await loadPictureEmojis();
+    const velBanner = await resolveBanner(guild.id, 'warden');
+    const card = new ContainerBuilder();
+    addBannerBlock(card, velBanner);
+    card.addTextDisplayComponents(textBlock(eventTitle('warden', 'Triggered Warden')))
+        .addSeparatorComponents(divider());
+    containerHeader(card, `> Safeguard: ${hit.kind}\n> Trigger: ${summary}`, guild.iconURL?.({ size: 256 }) || okiteIcon());
+    card.addSeparatorComponents(divider())
+        .addTextDisplayComponents(textBlock(body))
+        .addSeparatorComponents(divider())
+        .addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+    const channel = await getLogChannel(guild, 'security').catch(() => null);
+    if (!channel) return;
+    const pingRole = cfg?.wardenVelocityPingModRole ? (cfg?.modRoleId || null) : null;
+    await channel.send({
+        flags: V2_FLAG,
+        components: [card],
+        ...(velBanner ? { files: [velBanner.file()] } : {}),
+        allowedMentions: pingRole ? { parse: [], roles: [pingRole] } : { parse: [] }
+    }).catch(() => null);
+}
+
+async function sendVanguardIntegrityAlert(guild, { safeguard, actor, summary, detail, row }) {
+    await loadPictureEmojis();
+    const head = eventTitle('vanguard', 'Triggered Vanguard');
+    const actorLine = actor ? cardUser(actor, actor.id) : 'unknown';
+    const facts = [
+        `> Safeguard: integrity (${safeguard})`,
+        `> Actor: ${actorLine}`,
+        `> Summary: ${summary}`
+    ].join('\n');
+    const intBanner = await resolveBanner(guild.id, 'vanguard');
+    const build = (withServer) => {
+        const card = new ContainerBuilder();
+        addBannerBlock(card, intBanner);
+        card.addTextDisplayComponents(textBlock(head))
+            .addSeparatorComponents(divider());
+        containerHeader(card, withServer ? `> Server: ${plainText(guild.name)}\n${facts}` : facts, actor?.displayAvatarURL?.({ size: 256 }) || guild.iconURL?.({ size: 256 }) || okiteIcon());
+        if (detail) card.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(quoteBlock(clip(detail, 1200))));
+        card.addSeparatorComponents(divider()).addTextDisplayComponents(textBlock(`-# <t:${Math.floor(Date.now() / 1000)}:f>`));
+        return card;
+    };
+    const ch = await getLogChannel(guild, 'security').catch(() => null);
+    if (ch) {
+        const ping = guild.ownerId ? [textBlock(`<@${guild.ownerId}>`)] : [];
+        await ch.send({
+            flags: V2_FLAG,
+            components: [...ping, build(false), ...(row ? [row] : [])],
+            ...(intBanner ? { files: [intBanner.file()] } : {}),
+            allowedMentions: guild.ownerId ? { parse: [], users: [guild.ownerId] } : { parse: [] }
+        }).catch(() => null);
+    }
+    const adminRecipients = await vanguardAdminUsers(guild, actor?.id ? [actor.id] : []);
+    for (const admin of adminRecipients) {
+        await admin.send({
+            flags: V2_FLAG,
+            components: [build(true), ...(row ? [row] : [])],
+            ...(intBanner ? { files: [intBanner.file()] } : {}),
+            allowedMentions: { parse: [] }
+        }).catch(() => null);
+    }
+}
+
+async function isTrustedActor(guild, userId) {
+    if (!userId || userId === guild.ownerId || userId === client.user?.id) return true;
+    const m = await guild.members.fetch(userId).catch(() => null);
+    return Boolean(m?.permissions?.has(PermissionFlagsBits.Administrator));
+}
+
+async function handleBotAdded(member, cfg) {
+    const entry = await findExecutor(member.guild, AuditLogEvent.BotAdd, member.id);
+    const actor = entry?.executor ?? null;
+    if (actor && await isTrustedActor(member.guild, actor.id)) return;
+    let kicked = false;
+    if (cfg.vanguardKickBots && member.kickable) {
+        botKicks.add(`${member.guild.id}:${member.id}`);
+        kicked = await member.kick('vanguard integrity: unauthorized bot add').then(() => true).catch(() => false);
+        setTimeout(() => botKicks.delete(`${member.guild.id}:${member.id}`), 30000).unref();
+    }
+    const row = !kicked ? new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`vkb:${member.guild.id}:${member.id}`).setLabel('Kick Bot').setStyle(ButtonStyle.Danger)
+    ) : null;
+    await sendVanguardIntegrityAlert(member.guild, {
+        safeguard: 'bot-add',
+        actor,
+        summary: kicked ? `unauthorized bot **${plainText(member.user.username)}** auto-kicked` : `unauthorized bot **${plainText(member.user.username)}** added`,
+        detail: `Bot: ${cardUser(member.user, member.id)}`,
+        row
+    });
+}
+
+async function handleVanguardKickBot(interaction) {
+    const [, guildId, botId] = interaction.customId.split(':');
+    const guild = interaction.guild ?? client.guilds.cache.get(guildId);
+    if (!guild || (interaction.guildId && interaction.guildId !== guildId)) return interaction.reply({ content: 'server not found.', ephemeral: true });
+    const isAdmin = interaction.user.id === guild.ownerId || interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+    if (!isAdmin) return interaction.reply({ content: 'admin required.', ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    const botMember = await guild.members.fetch(botId).catch(() => null);
+    if (!botMember) return interaction.editReply('bot is no longer in the server.');
+    botKicks.add(`${guild.id}:${botId}`);
+    const ok = await botMember.kick(`vanguard integrity: kicked by ${interaction.user.username}`).then(() => true).catch(() => false);
+    setTimeout(() => botKicks.delete(`${guild.id}:${botId}`), 30000).unref();
+    if (!ok) return interaction.editReply('failed to kick bot (check role hierarchy).');
+    const disabled = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vkb:${guild.id}:${botId}`).setLabel('Bot Kicked').setStyle(ButtonStyle.Secondary).setDisabled(true));
+    const updated = interaction.message.components.map(c => c.type === ComponentType.ActionRow ? disabled.toJSON() : c);
+    await interaction.message.edit({ components: updated }).catch(() => null);
+    return interaction.editReply(`kicked **${botMember.user.username}**.`);
+}
+
+client.on(Events.ThreadCreate, safe(async (thread) => {
+    if (!thread.guild || !thread.ownerId) return;
+    const sCfg = await sentinelCfg(thread.guild.id);
+    if (!sCfg.enabled) return;
+    const member = await thread.guild.members.fetch(thread.ownerId).catch(() => null);
+    if (!member || member.user.bot || isStaff(member)) return;
+    const hit = sentinelTracker.checkThreadCreate(thread.guild.id, member.id, sCfg);
+    if (hit) await punishSentinel(thread.guild, member, hit, sCfg, thread.parentId);
+}));
+
+async function findWebhookCreate(guild, channelId) {
+    try {
+        const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.WebhookCreate, limit: 5 });
+        const entry = matchWebhookCreateEntry(logs.entries, channelId);
+        return entry ? {
+            executor: entry.executor,
+            reason: entry.reason,
+            webhookId: entry.target?.id ?? entry.targetId ?? null,
+            webhookName: entry.target?.name ?? entry.changes?.find?.(c => c.key === 'name')?.new ?? null
+        } : null;
+    } catch {
+        return null;
+    }
+}
+
+async function handleVanguardDeleteWebhook(interaction) {
+    const [, guildId, channelId, webhookId] = interaction.customId.split(':');
+    const guild = interaction.guild ?? client.guilds.cache.get(guildId);
+    if (!guild || (interaction.guildId && interaction.guildId !== guildId)) return interaction.reply({ content: 'server not found.', ephemeral: true });
+    const isAdmin = interaction.user.id === guild.ownerId || interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+    if (!isAdmin) return interaction.reply({ content: 'admin required.', ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    const channel = guild.channels.cache.get(channelId) ?? await guild.channels.fetch(channelId).catch(() => null);
+    if (!channel?.fetchWebhooks) return interaction.editReply('channel no longer available.');
+    const hooks = await channel.fetchWebhooks().catch(() => null);
+    const hook = hooks?.get(webhookId);
+    if (!hook) return interaction.editReply('webhook no longer exists.');
+    const ok = await hook.delete(`vanguard integrity: deleted by ${interaction.user.username}`).then(() => true).catch(() => false);
+    if (!ok) return interaction.editReply('failed to delete webhook (check Manage Webhooks permission).');
+    const disabled = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vdw:${guild.id}:${channelId}:${webhookId}`).setLabel('Webhook Deleted').setStyle(ButtonStyle.Secondary).setDisabled(true));
+    const updated = interaction.message.components.map(c => c.type === ComponentType.ActionRow ? disabled.toJSON() : c);
+    await interaction.message.edit({ components: updated }).catch(() => null);
+    return interaction.editReply(`deleted webhook **${plainText(hook.name)}**`);
+}
+
+client.on(Events.WebhooksUpdate, safe(async (channel) => {
+    if (!channel.guild) return;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(channel.guild.id).catch(() => null) : config;
+    if (!cfg?.vanguardIntegrityEnabled || cfg.vanguardWatchWebhooks === false) return;
+    const entry = await findWebhookCreate(channel.guild, channel.id);
+    if (!entry?.executor || await isTrustedActor(channel.guild, entry.executor.id)) return;
+    let deleted = false;
+    if (cfg.vanguardDeleteWebhooks && entry.webhookId && channel.fetchWebhooks) {
+        const hooks = await channel.fetchWebhooks().catch(() => null);
+        const hook = hooks?.get(entry.webhookId);
+        if (hook) deleted = await hook.delete('vanguard integrity: unauthorized webhook create').then(() => true).catch(() => false);
+    }
+    const row = !deleted && entry.webhookId ? new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`vdw:${channel.guild.id}:${channel.id}:${entry.webhookId}`).setLabel('Delete Webhook').setStyle(ButtonStyle.Danger)
+    ) : null;
+    const label = entry.webhookName ? `**${plainText(entry.webhookName)}**` : 'webhook';
+    await sendVanguardIntegrityAlert(channel.guild, {
+        safeguard: 'webhook',
+        actor: entry.executor,
+        summary: deleted ? `unauthorized webhook ${label} auto-deleted in <#${channel.id}>` : `webhook ${entry.webhookName ? `${label} ` : ''}created in <#${channel.id}>`,
+        detail: `Channel: <#${channel.id}> (\`${channel.name}\`)${entry.webhookId ? `\nWebhook ID: \`${entry.webhookId}\`` : ''}`,
+        row
+    });
+}));
+
+client.on(Events.GuildRoleUpdate, safe(async (oldRole, newRole) => {
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(newRole.guild.id).catch(() => null) : config;
+    if (!cfg?.vanguardIntegrityEnabled || cfg.vanguardWatchPerms === false) return;
+    const added = diffAddedPerms(oldRole.permissions, newRole.permissions, PermissionFlagsBits);
+    if (!added.length) return;
+    const entry = await findExecutor(newRole.guild, AuditLogEvent.RoleUpdate, newRole.id);
+    if (!entry?.executor || await isTrustedActor(newRole.guild, entry.executor.id)) return;
+    await sendVanguardIntegrityAlert(newRole.guild, {
+        safeguard: 'role-perm',
+        actor: entry.executor,
+        summary: `dangerous perms added to <@&${newRole.id}>`,
+        detail: `Added: ${added.join(', ')}`
+    });
+}));
+
+client.on(Events.ChannelUpdate, safe(async (oldChannel, newChannel) => {
+    if (!newChannel.guild) return;
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(newChannel.guild.id).catch(() => null) : config;
+    if (!cfg?.vanguardIntegrityEnabled || cfg.vanguardWatchPerms === false) return;
+    const added = diffEveryoneOverwrite(oldChannel, newChannel, newChannel.guild.id, PermissionFlagsBits);
+    if (!added.length) return;
+    const hasOldOw = Boolean(oldChannel?.permissionOverwrites?.cache?.get?.(newChannel.guild.id));
+    const entry = (await findExecutor(newChannel.guild, hasOldOw ? AuditLogEvent.ChannelOverwriteUpdate : AuditLogEvent.ChannelOverwriteCreate, newChannel.id))
+        ?? (await findExecutor(newChannel.guild, hasOldOw ? AuditLogEvent.ChannelOverwriteCreate : AuditLogEvent.ChannelOverwriteUpdate, newChannel.id));
+    if (!entry?.executor || await isTrustedActor(newChannel.guild, entry.executor.id)) return;
+    await sendVanguardIntegrityAlert(newChannel.guild, {
+        safeguard: 'overwrite',
+        actor: entry.executor,
+        summary: `@everyone granted dangerous perms in <#${newChannel.id}>`,
+        detail: `Added: ${added.join(', ')}`
+    });
+}));
+
+client.on(Events.GuildUpdate, safe(async (oldGuild, newGuild) => {
+    const cfg = process.env.MONGODB_URI ? await getCachedGuildConfig(newGuild.id).catch(() => null) : config;
+    if (!cfg?.vanguardIntegrityEnabled || cfg.vanguardWatchPerms === false) return;
+    const changes = diffGuildSettings(oldGuild, newGuild);
+    if (!changes.length) return;
+    const entry = await findExecutor(newGuild, AuditLogEvent.GuildUpdate, newGuild.id);
+    if (!entry?.executor || await isTrustedActor(newGuild, entry.executor.id)) return;
+    await sendVanguardIntegrityAlert(newGuild, {
+        safeguard: 'settings',
+        actor: entry.executor,
+        summary: 'server settings modified by non-admin',
+        detail: changes.join('\n')
+    });
+}));
+
+async function runBannerCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand?.() || 'show';
+    if (sub === 'show') {
+        const custom = await resolveBanner(guild.id, null);
+        if (!custom) return interaction.reply({ content: 'no custom server banner set (security cards use Okité watermark fallbacks).', ephemeral: true });
+        const card = new ContainerBuilder();
+        addBannerBlock(card, custom);
+        card.addTextDisplayComponents(textBlock('current server banner'));
+        return interaction.reply({ flags: V2_FLAG | MessageFlags.Ephemeral, components: [card], files: [custom.file()] });
+    }
+    if (sub === 'reset') {
+        bannerManager.clear(guild.id);
+        await saveGuildPatch(guild.id, { serverBannerFile: null });
+        return interaction.reply({ content: 'server banner cleared. security cards now use Okité watermark fallbacks.', ephemeral: true });
+    }
+    if (sub === 'set') {
+        const attachment = interaction.options.getAttachment('image');
+        const ext = bannerExtFromAttachment(attachment);
+        if (!ext) return interaction.reply({ content: 'unsupported format. upload a `png`, `jpg`, `webp`, or `gif`.', ephemeral: true });
+        if ((attachment.size ?? 0) > MAX_BANNER_BYTES) return interaction.reply({ content: 'banner too large (max 8 MB).', ephemeral: true });
+        await interaction.deferReply({ ephemeral: true });
+        try {
+            const res = await fetchAttachment(attachment.url, { signal: AbortSignal.timeout(20000) });
+            if (!res.ok) return interaction.editReply('failed to download image.');
+            const buf = Buffer.from(await res.arrayBuffer());
+            const saved = bannerManager.save(guild.id, buf, ext);
+            await saveGuildPatch(guild.id, { serverBannerFile: saved.name });
+            return interaction.editReply('server banner updated.');
+        } catch (err) {
+            return interaction.editReply(`banner upload failed: ${err.message}`);
+        }
+    }
+    return interaction.reply({ content: 'unknown subcommand.', ephemeral: true });
+}
+
+async function applyAutoRoles(member, cfg) {
+    if (!cfg?.autoRoleEnabled || !Array.isArray(cfg.autoRoleIds) || !cfg.autoRoleIds.length) return;
+    if (member.user?.bot && !cfg.autoRoleBots) return;
+    const valid = [];
+    for (const id of cfg.autoRoleIds) {
+        const role = member.guild.roles.cache.get(id) ?? await member.guild.roles.fetch(id).catch(() => null);
+        if (isAssignableRole(role, member.guild).ok && !member.roles.cache.has(id)) valid.push(id);
+    }
+    if (valid.length) await member.roles.add(valid, 'autorole').catch(err => console.error(`autorole assign failed (${member.guild.id}/${member.id}):`, err.message));
+}
+
+async function resolveWelcomeEmojis(guild, member, cfg) {
+    const user = member?.user ?? member;
+    const authorIconSetting = String(cfg?.welcomeAuthorIcon ?? 'avatar').trim();
+    const authorLower = authorIconSetting.toLowerCase();
+    let authorEmoji = '';
+    if (authorLower === 'avatar' || authorLower === '{authoravatar}' || authorLower === '{avatar}') {
+        authorEmoji = await userEmoji(user).catch(() => '');
+    } else if (authorLower === 'servericon' || authorLower === '{servericon}') {
+        authorEmoji = await guildEmoji(guild).catch(() => '');
+    } else if (authorLower !== 'none') {
+        const customUrl = safeUrl(authorIconSetting);
+        if (customUrl) {
+            const hash = require('node:crypto').createHash('sha1').update(customUrl).digest('hex').slice(0, 7);
+            authorEmoji = await pictureEmoji('wa', guild.id, hash, customUrl).catch(() => '');
+        }
+    }
+    const footerEmoji = cfg?.welcomeFooterEnabled !== false && cfg?.welcomeFooterIcon !== false
+        ? await guildEmoji(guild).catch(() => '')
+        : '';
+    const thumbnailUrl = resolveThumbnailUrl(cfg?.welcomeThumbnail ?? 'none', guild, member);
+    return { authorEmoji, footerEmoji, thumbnailUrl };
+}
+
+async function sendWelcomeCard(member, cfg, inviteInfo = null) {
+    if (!cfg?.welcomeEnabled || !cfg.welcomeChannelId) return;
+    const channel = member.guild.channels.cache.get(cfg.welcomeChannelId) ?? await member.guild.channels.fetch(cfg.welcomeChannelId).catch(() => null);
+    if (!channel?.isTextBased?.()) return;
+    const me = member.guild.members.me;
+    if (me && !channel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) return;
+    const banner = welcomeBannerStore.resolve(member.guild.id, cfg.welcomeBannerFile);
+    const { authorEmoji, footerEmoji, thumbnailUrl } = await resolveWelcomeEmojis(member.guild, member, cfg);
+    const payload = buildWelcomePayload(member.guild, member, cfg, { banner, inviteCode: inviteInfo?.code ?? null, authorEmoji, footerEmoji, thumbnailUrl });
+    await channel.send(payload);
+}
+
+function formatWelcomeStatus(cfg) {
+    const btns = Array.isArray(cfg.welcomeButtons) ? cfg.welcomeButtons : [];
+    const authorIcon = cfg.welcomeAuthorIcon ?? 'avatar';
+    const thumb = cfg.welcomeThumbnail ?? 'none';
+    return [
+        `welcome: **${cfg.welcomeEnabled ? 'on' : 'off'}**`,
+        `channel: ${cfg.welcomeChannelId ? `<#${cfg.welcomeChannelId}>` : 'unset'}`,
+        `author: ${cfg.welcomeAuthor === '' ? 'hidden' : `\`${(cfg.welcomeAuthor ?? '{display}').slice(0, 60)}\``} / icon: \`${authorIcon}\``,
+        `thumbnail: \`${thumb}\` / banner: ${cfg.welcomeBannerFile ? `\`${cfg.welcomeBannerFile}\`` : 'none'}`,
+        `title: ${cfg.welcomeTitle ? `\`${cfg.welcomeTitle.slice(0, 80)}\`` : 'none'} / weight: \`${cfg.welcomeTitleWeight ?? 'small'}\` / gap: **${cfg.welcomeTitleGap ? 'on' : 'off'}**`,
+        `body: ${cfg.welcomeBody ? `\`${cfg.welcomeBody.replace(/\n/g, '\\n').slice(0, 120)}\`` : 'default'}`,
+        `footer: **${cfg.welcomeFooterEnabled === false ? 'off' : 'on'}** / icon: **${cfg.welcomeFooterIcon === false ? 'off' : 'on'}** / ${cfg.welcomeFooter === '' ? 'hidden' : `\`${(cfg.welcomeFooter ?? '{ordinal} member').slice(0, 60)}\``}`,
+        `accent: ${typeof cfg.welcomeColor === 'number' ? `\`#${cfg.welcomeColor.toString(16).padStart(6, '0')}\`` : 'none'} / ping: **${cfg.welcomePing === false ? 'off' : 'on'}** / meta: **${cfg.welcomeShowMeta ? 'on' : 'off'}**`,
+        `rules: ${cfg.welcomeRulesChannelId ? `<#${cfg.welcomeRulesChannelId}>` : 'unset'}`,
+        `buttons (${btns.length}/25): ${btns.length ? btns.map((b, i) => `**${i + 1}.** [${b.label}](${b.url})`).join(' / ') : 'none'}`
+    ].join('\n');
+}
+
+function welcomePatchFromOptions(options) {
+    const patch = {};
+    const channel = options.getChannel('channel');
+    if (channel) patch.welcomeChannelId = channel.id;
+    const rules = options.getChannel('rules');
+    if (rules) patch.welcomeRulesChannelId = rules.id;
+    const authorIconUrl = options.getString('author-icon-url');
+    const authorIcon = options.getString('author-icon');
+    if (authorIconUrl !== null) {
+        const cleanUrl = safeUrl(authorIconUrl);
+        if (!cleanUrl) return { error: 'invalid author-icon-url; use http or https' };
+        patch.welcomeAuthorIcon = cleanUrl;
+    } else if (authorIcon !== null) {
+        patch.welcomeAuthorIcon = authorIcon;
+    }
+    const thumbUrl = options.getString('thumbnail-url');
+    const thumb = options.getString('thumbnail');
+    if (thumbUrl !== null) {
+        const cleanUrl = safeUrl(thumbUrl);
+        if (!cleanUrl) return { error: 'invalid thumbnail-url; use http or https' };
+        patch.welcomeThumbnail = cleanUrl;
+    } else if (thumb !== null) {
+        patch.welcomeThumbnail = thumb;
+    }
+    const footerEnabled = options.getBoolean('footer-enabled');
+    if (footerEnabled !== null) patch.welcomeFooterEnabled = footerEnabled;
+    const footerIcon = options.getBoolean('footer-icon');
+    if (footerIcon !== null) patch.welcomeFooterIcon = footerIcon;
+    const colorRaw = options.getString('color');
+    if (colorRaw !== null) {
+        const clean = colorRaw.trim().toLowerCase();
+        if (clean === 'none' || clean === 'reset') patch.welcomeColor = null;
+        else {
+            const parsed = parseHexColor(colorRaw);
+            if (parsed === null) return { error: 'invalid hex color; use `#rrggbb` or `none`' };
+            patch.welcomeColor = parsed;
+        }
+    }
+    const ping = options.getBoolean('ping');
+    if (ping !== null) patch.welcomePing = ping;
+    const meta = options.getBoolean('meta');
+    if (meta !== null) patch.welcomeShowMeta = meta;
+    return { patch };
+}
+
+async function handleWelcomeModal(interaction) {
+    if (!interaction.guild || (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator))) {
+        return interaction.reply({ content: 'missing permission: **Manage Server**', flags: MessageFlags.Ephemeral });
+    }
+    const authorRaw = interaction.fields.getTextInputValue('author').trim();
+    const titleRaw = interaction.fields.getTextInputValue('title').trim();
+    const bodyRaw = interaction.fields.getTextInputValue('body');
+    const footerRaw = interaction.fields.getTextInputValue('footer').trim();
+    const patch = {
+        welcomeAuthor: authorRaw.toLowerCase() === 'none' ? '' : (authorRaw || null),
+        welcomeTitle: titleRaw.toLowerCase() === 'none' ? null : (titleRaw || null),
+        welcomeBody: bodyRaw.trim() ? bodyRaw : null,
+        welcomeFooter: footerRaw.toLowerCase() === 'none' ? '' : (footerRaw || null)
+    };
+    if (interaction.fields.fields.has('title-style')) {
+        const [style] = interaction.fields.getStringSelectValues('title-style');
+        const [weight, gap] = style?.split('-') ?? [];
+        if (['plain', 'bold', 'small', 'medium', 'large'].includes(weight)) {
+            patch.welcomeTitleWeight = weight;
+            patch.welcomeTitleGap = gap === 'gap';
+        }
+    } else if (interaction.fields.fields.has('color')) {
+        const colorRaw = interaction.fields.getTextInputValue('color').trim().toLowerCase();
+        const color = parseHexColor(colorRaw);
+        if (color === null && colorRaw && colorRaw !== 'none' && colorRaw !== 'reset') {
+            return interaction.reply({ content: 'invalid hex color; use `#rrggbb` or `none`', flags: MessageFlags.Ephemeral });
+        }
+        patch.welcomeColor = color;
+    }
+    await saveGuildPatch(interaction.guildId, patch);
+    const updated = (await getCachedGuildConfig(interaction.guildId)) ?? patch;
+    return interaction.reply({ content: formatWelcomeStatus(updated), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+}
+
+async function runWelcomeCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand();
+    const cfg = (await getCachedGuildConfig(guild.id)) ?? {};
+    if (interaction.options.getSubcommandGroup?.() === 'config') {
+        if (sub === 'export') {
+            const file = new AttachmentBuilder(Buffer.from(exportWelcomeConfig(cfg)), { name: 'welcome.json' });
+            return interaction.reply({ content: 'import with `/welcome config import`.', files: [file], flags: MessageFlags.Ephemeral });
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const { text, error } = await readConfigAttachment(interaction.options.getAttachment('file', true), MAX_WELCOME_CONFIG_BYTES);
+        if (error) return interaction.editReply(error);
+        let patch;
+        try {
+            patch = importWelcomeConfig(text);
+        } catch {
+            return interaction.editReply('could not read the config. use a JSON file from `/welcome config export`.');
+        }
+        await saveGuildPatch(guild.id, patch);
+        return interaction.editReply('welcome config imported. use `/welcome test` to preview it.');
+    }
+    if (sub === 'status') return interaction.reply({ content: formatWelcomeStatus(cfg), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    if (sub === 'customize') return interaction.showModal(buildWelcomeModal(cfg));
+    if (sub === 'off') {
+        await saveGuildPatch(guild.id, { welcomeEnabled: false });
+        return interaction.reply({ content: 'welcome cards **off**; saved settings kept', flags: MessageFlags.Ephemeral });
+    }
+    if (sub === 'setup' || sub === 'media') {
+        const { patch, error } = welcomePatchFromOptions(interaction.options);
+        if (error) return interaction.reply({ content: error, flags: MessageFlags.Ephemeral });
+        if (sub === 'setup') {
+            const ch = interaction.options.getChannel('channel', true);
+            const me = guild.members.me;
+            if (me && !ch.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
+                return interaction.reply({ content: `missing View Channel / Send Messages in <#${ch.id}>`, flags: MessageFlags.Ephemeral });
+            }
+            patch.welcomeEnabled = true;
+            patch.welcomeChannelId = ch.id;
+        }
+        await saveGuildPatch(guild.id, patch);
+        const updated = (await getCachedGuildConfig(guild.id)) ?? { ...cfg, ...patch };
+        return interaction.reply({ content: formatWelcomeStatus(updated), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    if (sub === 'banner-reset') {
+        welcomeBannerStore.clear(guild.id);
+        await saveGuildPatch(guild.id, { welcomeBannerFile: null });
+        return interaction.reply({ content: 'welcome banner cleared', flags: MessageFlags.Ephemeral });
+    }
+    if (sub === 'banner-set') {
+        const attachment = interaction.options.getAttachment('image', true);
+        const ext = bannerExtFromAttachment(attachment);
+        if (!ext) return interaction.reply({ content: 'unsupported format; upload `png`, `jpg`, `webp`, or `gif`', flags: MessageFlags.Ephemeral });
+        if ((attachment.size ?? 0) > MAX_BANNER_BYTES) return interaction.reply({ content: 'banner too large (max 8 MB)', flags: MessageFlags.Ephemeral });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        try {
+            const res = await fetchAttachment(attachment.url, { signal: AbortSignal.timeout(20000) });
+            if (!res.ok) return interaction.editReply('failed to download image');
+            const saved = welcomeBannerStore.save(guild.id, Buffer.from(await res.arrayBuffer()), ext);
+            await saveGuildPatch(guild.id, { welcomeBannerFile: saved.name });
+            return interaction.editReply(`welcome banner saved (\`${saved.name}\`)`);
+        } catch (err) {
+            return interaction.editReply(`failed to save banner: ${err.message}`);
+        }
+    }
+    if (sub === 'button-add') {
+        const label = interaction.options.getString('label', true).trim();
+        const url = safeUrl(interaction.options.getString('url', true));
+        if (!url) return interaction.reply({ content: 'invalid URL; use http or https', flags: MessageFlags.Ephemeral });
+        const buttons = Array.isArray(cfg.welcomeButtons) ? [...cfg.welcomeButtons] : [];
+        if (buttons.length >= 25) return interaction.reply({ content: 'limit reached (25 buttons); remove one first', flags: MessageFlags.Ephemeral });
+        buttons.push({ label: label.slice(0, 80), url });
+        await saveGuildPatch(guild.id, { welcomeButtons: buttons });
+        return interaction.reply({ content: `added button **${label}** (${buttons.length}/25)`, flags: MessageFlags.Ephemeral });
+    }
+    if (sub === 'button-remove') {
+        const n = interaction.options.getInteger('number', true);
+        const buttons = Array.isArray(cfg.welcomeButtons) ? [...cfg.welcomeButtons] : [];
+        if (!buttons[n - 1]) return interaction.reply({ content: `no button #${n}`, flags: MessageFlags.Ephemeral });
+        const [gone] = buttons.splice(n - 1, 1);
+        await saveGuildPatch(guild.id, { welcomeButtons: buttons });
+        return interaction.reply({ content: `removed button **${gone.label}**`, flags: MessageFlags.Ephemeral });
+    }
+    if (sub === 'button-clear') {
+        await saveGuildPatch(guild.id, { welcomeButtons: [] });
+        return interaction.reply({ content: 'cleared all welcome buttons', flags: MessageFlags.Ephemeral });
+    }
+    if (sub === 'test') {
+        const targetChannel = interaction.options.getChannel('channel') ?? (cfg.welcomeChannelId ? guild.channels.cache.get(cfg.welcomeChannelId) : null) ?? interaction.channel;
+        if (!targetChannel?.isTextBased?.()) return interaction.reply({ content: 'invalid target channel', flags: MessageFlags.Ephemeral });
+        const me = guild.members.me;
+        if (me && !targetChannel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
+            return interaction.reply({ content: `missing View Channel / Send Messages in <#${targetChannel.id}>`, flags: MessageFlags.Ephemeral });
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const banner = welcomeBannerStore.resolve(guild.id, cfg.welcomeBannerFile);
+        const { authorEmoji, footerEmoji, thumbnailUrl } = await resolveWelcomeEmojis(guild, interaction.member, cfg);
+        const payload = buildWelcomePayload(guild, interaction.member, cfg, { banner, inviteCode: 'sample', authorEmoji, footerEmoji, thumbnailUrl });
+        await targetChannel.send(payload);
+        return interaction.editReply(`sent preview to <#${targetChannel.id}>`);
+    }
+}
+
+async function runAutoRoleCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand();
+    const cfg = (await getCachedGuildConfig(guild.id)) ?? {};
+    const ids = Array.isArray(cfg.autoRoleIds) ? [...cfg.autoRoleIds] : [];
+    const describe = (on, bots, list) => `autorole: **${on ? 'on' : 'off'}** / bots: **${bots ? 'on' : 'off'}**\nroles (${list.length}/10): ${list.length ? list.map(id => `<@&${id}>`).join(' / ') : 'none'}`;
+
+    if (sub === 'status') return interaction.reply({ content: describe(cfg.autoRoleEnabled, cfg.autoRoleBots, ids), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    if (sub === 'enable') {
+        if (!ids.length) return interaction.reply({ content: 'add a role first with `/autorole add`', flags: MessageFlags.Ephemeral });
+        await saveGuildPatch(guild.id, { autoRoleEnabled: true });
+        return interaction.reply({ content: describe(true, cfg.autoRoleBots, ids), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    if (sub === 'disable') {
+        await saveGuildPatch(guild.id, { autoRoleEnabled: false });
+        return interaction.reply({ content: describe(false, cfg.autoRoleBots, ids), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    if (sub === 'bots') {
+        const bots = interaction.options.getBoolean('enabled', true);
+        await saveGuildPatch(guild.id, { autoRoleBots: bots });
+        return interaction.reply({ content: describe(cfg.autoRoleEnabled, bots, ids), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    if (sub === 'clear') {
+        await saveGuildPatch(guild.id, { autoRoleEnabled: false, autoRoleIds: [] });
+        return interaction.reply({ content: 'cleared all autoroles; autorole **off**', flags: MessageFlags.Ephemeral });
+    }
+    if (sub === 'add') {
+        const role = interaction.options.getRole('role', true);
+        const check = isAssignableRole(role, guild);
+        if (!check.ok) return interaction.reply({ content: check.reason, flags: MessageFlags.Ephemeral });
+        if (interaction.user.id !== guild.ownerId && role.position >= interaction.member.roles.highest.position) {
+            return interaction.reply({ content: `cannot add <@&${role.id}>; above or equal to your highest role`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+        }
+        if (ids.includes(role.id)) return interaction.reply({ content: `<@&${role.id}> already in autoroles`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+        if (ids.length >= 10) return interaction.reply({ content: 'limit reached (10 autoroles)', flags: MessageFlags.Ephemeral });
+        ids.push(role.id);
+        await saveGuildPatch(guild.id, { autoRoleIds: ids });
+        return interaction.reply({ content: `${describe(cfg.autoRoleEnabled, cfg.autoRoleBots, ids)}${cfg.autoRoleEnabled ? '' : '\n-# still off; run `/autorole enable` to activate'}`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    if (sub === 'remove') {
+        const role = interaction.options.getRole('role', true);
+        if (!ids.includes(role.id)) return interaction.reply({ content: `<@&${role.id}> is not in autoroles`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+        const next = ids.filter(id => id !== role.id);
+        await saveGuildPatch(guild.id, { autoRoleIds: next, ...(next.length ? {} : { autoRoleEnabled: false }) });
+        return interaction.reply({ content: describe(next.length ? cfg.autoRoleEnabled : false, cfg.autoRoleBots, next), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+}
+
+async function refreshReactionRoleMessage(guild, panel) {
+    if (!panel.channelId || !panel.messageId) return false;
+    const channel = guild.channels.cache.get(panel.channelId) ?? await guild.channels.fetch(panel.channelId).catch(() => null);
+    if (!channel?.isTextBased?.()) return false;
+    const msg = await channel.messages.fetch(panel.messageId).catch(() => null);
+    if (!msg) return false;
+    await msg.edit(buildPanelPayload(panel, guild));
+    return true;
+}
+
+async function runReactionRolesCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand();
+    const reply = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+
+    if (sub === 'list') {
+        const panels = await ReactionRole.find({ guildId: guild.id }).sort({ createdAt: -1 }).lean();
+        if (!panels.length) return reply('no reaction role panels; use `/reactionroles create`');
+        const lines = panels.map(p => `\`${p.panelId}\` / **${p.mode}** (${p.multi === false ? 'single' : 'multi'}) / ${p.entries.length} role(s) / ${p.channelId && p.messageId ? `https://discord.com/channels/${guild.id}/${p.channelId}/${p.messageId}` : 'unposted'}${p.title ? ` / ${p.title.slice(0, 40)}` : ''}`);
+        return reply(lines.join('\n'));
+    }
+
+    if (sub === 'create') {
+        const channel = interaction.options.getChannel('channel', true);
+        const me = guild.members.me;
+        if (me && !channel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
+            return reply(`missing View Channel / Send Messages in <#${channel.id}>`);
+        }
+        const colorRaw = interaction.options.getString('color');
+        const color = colorRaw ? parseHexColor(colorRaw) : null;
+        if (colorRaw && color === null) return reply('invalid hex color; use `#rrggbb`');
+        const panel = {
+            guildId: guild.id,
+            panelId: makePanelId(),
+            channelId: channel.id,
+            messageId: null,
+            title: interaction.options.getString('title')?.trim().slice(0, 256) ?? null,
+            body: interaction.options.getString('body')?.replace(/\\n/g, '\n').trim().slice(0, 3000) ?? null,
+            footer: interaction.options.getString('footer')?.trim().slice(0, 256) ?? null,
+            color,
+            mode: interaction.options.getString('mode', true),
+            multi: interaction.options.getBoolean('multi') ?? true,
+            max: interaction.options.getInteger('max') ?? null,
+            entries: []
+        };
+        const sent = await channel.send(buildPanelPayload(panel, guild));
+        panel.messageId = sent.id;
+        await ReactionRole.create(panel);
+        return reply(`created panel \`${panel.panelId}\` in <#${channel.id}>; add roles with \`/reactionroles add panel:${panel.panelId}\``);
+    }
+
+    const panelId = interaction.options.getString('panel', true).trim().toLowerCase();
+    const panel = await ReactionRole.findOne({ guildId: guild.id, panelId });
+    if (!panel) return reply(`panel \`${panelId}\` not found`);
+
+    if (sub === 'add') {
+        const role = interaction.options.getRole('role', true);
+        const check = isAssignableRole(role, guild);
+        if (!check.ok) return reply(check.reason);
+        if (interaction.user.id !== guild.ownerId && role.position >= interaction.member.roles.highest.position) {
+            return reply(`cannot add <@&${role.id}>; above or equal to your highest role`);
+        }
+        if (panel.entries.some(e => e.roleId === role.id)) return reply(`<@&${role.id}> already on panel \`${panelId}\``);
+        if (panel.entries.length >= 25) return reply('limit reached (25 roles per panel)');
+        const emojiRaw = interaction.options.getString('emoji');
+        if (emojiRaw && !parseEmojiInput(emojiRaw, guild)) return reply('invalid emoji; use unicode, `:name:`, or custom emoji tag');
+        panel.entries.push({
+            roleId: role.id,
+            label: interaction.options.getString('label')?.trim().slice(0, 80) ?? null,
+            description: interaction.options.getString('description')?.trim().slice(0, 100) ?? null,
+            emoji: emojiRaw?.trim() ?? null,
+            style: interaction.options.getString('style') ?? 'secondary'
+        });
+        await panel.save();
+        const edited = await refreshReactionRoleMessage(guild, panel).catch(() => false);
+        return reply(`added <@&${role.id}> to \`${panelId}\` (${panel.entries.length}/25)${edited ? '; container updated' : '; run `/reactionroles post` to send'}`);
+    }
+
+    if (sub === 'remove') {
+        const role = interaction.options.getRole('role', true);
+        const before = panel.entries.length;
+        panel.entries = panel.entries.filter(e => e.roleId !== role.id);
+        if (panel.entries.length === before) return reply(`<@&${role.id}> is not on panel \`${panelId}\``);
+        await panel.save();
+        const edited = await refreshReactionRoleMessage(guild, panel).catch(() => false);
+        return reply(`removed <@&${role.id}> from \`${panelId}\`${edited ? '; container updated' : ''}`);
+    }
+
+    if (sub === 'edit') {
+        const title = interaction.options.getString('title');
+        if (title !== null) panel.title = title.trim().toLowerCase() === 'none' ? null : title.trim().slice(0, 256);
+        const body = interaction.options.getString('body');
+        if (body !== null) panel.body = body.trim().toLowerCase() === 'none' ? null : body.replace(/\\n/g, '\n').trim().slice(0, 3000);
+        const footer = interaction.options.getString('footer');
+        if (footer !== null) panel.footer = footer.trim().toLowerCase() === 'none' ? null : footer.trim().slice(0, 256);
+        const colorRaw = interaction.options.getString('color');
+        if (colorRaw !== null) {
+            if (colorRaw.trim().toLowerCase() === 'reset') panel.color = null;
+            else {
+                const parsed = parseHexColor(colorRaw);
+                if (parsed === null) return reply('invalid hex color; use `#rrggbb` or `reset`');
+                panel.color = parsed;
+            }
+        }
+        const mode = interaction.options.getString('mode');
+        if (mode) panel.mode = mode;
+        const multi = interaction.options.getBoolean('multi');
+        if (multi !== null) panel.multi = multi;
+        const max = interaction.options.getInteger('max');
+        if (max !== null) panel.max = max;
+        await panel.save();
+        const edited = await refreshReactionRoleMessage(guild, panel).catch(() => false);
+        return reply(`updated panel \`${panelId}\`${edited ? '; container updated' : '; run `/reactionroles post` to send'}`);
+    }
+
+    if (sub === 'post') {
+        const channel = interaction.options.getChannel('channel') ?? (panel.channelId ? guild.channels.cache.get(panel.channelId) : null) ?? interaction.channel;
+        if (!channel?.isTextBased?.()) return reply('invalid target channel');
+        const me = guild.members.me;
+        if (me && !channel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
+            return reply(`missing View Channel / Send Messages in <#${channel.id}>`);
+        }
+        const sent = await channel.send(buildPanelPayload(panel, guild));
+        panel.channelId = channel.id;
+        panel.messageId = sent.id;
+        await panel.save();
+        return reply(`posted panel \`${panelId}\` to <#${channel.id}>`);
+    }
+
+    if (sub === 'delete') {
+        const dropMsg = Boolean(interaction.options.getBoolean('delete-message'));
+        if (dropMsg && panel.channelId && panel.messageId) {
+            const channel = guild.channels.cache.get(panel.channelId) ?? await guild.channels.fetch(panel.channelId).catch(() => null);
+            const msg = await channel?.messages?.fetch(panel.messageId).catch(() => null);
+            await msg?.delete().catch(() => null);
+        }
+        await ReactionRole.deleteOne({ _id: panel._id });
+        return reply(`deleted panel \`${panelId}\`${dropMsg ? ' and message' : ''}`);
+    }
+}
+
+async function runVelocityCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand?.() || 'status';
+    const cfg = (process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config) ?? {};
+    if (sub === 'status') {
+        const lines = [
+            `\`-\` enabled: **${cfg.wardenVelocityEnabled ? 'true' : 'false'}**`,
+            `\`-\` spike: **${cfg.wardenVelocityJoins ?? DEFAULT_VELOCITY.joins}** joins in **${cfg.wardenVelocityWindow ?? DEFAULT_VELOCITY.windowSeconds}s**`,
+            `\`-\` churn: **${cfg.wardenVelocityChurn ?? DEFAULT_VELOCITY.churnCount}** rejoins in **5m**`,
+            `\`-\` pingmodrole: **${cfg.wardenVelocityPingModRole ? 'on' : 'off'}**`
+        ];
+        return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+    }
+    if (sub === 'on' || sub === 'off') {
+        await saveGuildPatch(guild.id, { wardenVelocityEnabled: sub === 'on' });
+        return interaction.reply({ content: `warden velocity: **${sub}**`, ephemeral: true });
+    }
+    if (sub === 'joins') {
+        const n = interaction.options.getInteger('count');
+        await saveGuildPatch(guild.id, { wardenVelocityJoins: n });
+        return interaction.reply({ content: `velocity spike set to **${n}** joins.`, ephemeral: true });
+    }
+    if (sub === 'window') {
+        const n = interaction.options.getInteger('seconds');
+        await saveGuildPatch(guild.id, { wardenVelocityWindow: n });
+        return interaction.reply({ content: `velocity window set to **${n}s**.`, ephemeral: true });
+    }
+    if (sub === 'churn') {
+        const n = interaction.options.getInteger('count');
+        await saveGuildPatch(guild.id, { wardenVelocityChurn: n });
+        return interaction.reply({ content: `join-leave churn set to **${n}** rejoins / 5m.`, ephemeral: true });
+    }
+    if (sub === 'pingmodrole') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { wardenVelocityPingModRole: enabled });
+        return interaction.reply({ content: `warden velocity pingmodrole: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    return interaction.reply({ content: 'unknown subcommand.', ephemeral: true });
+}
+
+async function runSentinelCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand?.() || 'status';
+    const cfg = await sentinelCfg(guild.id);
+    if (sub === 'status') {
+        const lines = [
+            `\`-\` enabled: **${cfg.enabled ? 'true' : 'false'}**`,
+            `\`-\` flood: **${cfg.floodCount}** msgs in **${cfg.floodSeconds}s**`,
+            `\`-\` duplicate-payloads: ${cfg.dupCount > 0 ? `**${cfg.dupCount}x** in **${cfg.dupSeconds}s** (min **${cfg.dupMinLength}** chars)` : '**off**'}`,
+            `\`-\` wall: ${cfg.newlineLimit > 0 ? `**${cfg.newlineLimit}** line breaks / msg` : '**off**'}`,
+            `\`-\` chars: ${cfg.charLimit > 0 ? `**${cfg.charLimit}** / msg` : '**off**'}`,
+            `\`-\` threads: ${cfg.threadLimit > 0 ? `**${cfg.threadLimit}** / 60s` : '**off**'}`,
+            `\`-\` voice: ${cfg.vcJoinLimit > 0 ? `**${cfg.vcJoinLimit}** joins / 20s` : '**off**'}`,
+            `\`-\` mentions: **${cfg.mentionLimit}** max per msg`,
+            `\`-\` files: **${cfg.blockFiles ? 'blocked' : 'allowed'}**`,
+            `\`-\` action: **${cfg.action}**${cfg.action === 'mute' ? ` (${cfg.muteDuration})` : ''}`,
+            `\`-\` pingmodrole: **${cfg.pingModRole ? 'on' : 'off'}**`
+        ];
+        return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+    }
+    if (sub === 'on' || sub === 'off') {
+        await saveGuildPatch(guild.id, { sentinelEnabled: sub === 'on' });
+        return interaction.reply({ content: `sentinel: **${sub}**`, ephemeral: true });
+    }
+    if (sub === 'flood') {
+        const count = interaction.options.getInteger('count');
+        const seconds = interaction.options.getInteger('seconds');
+        await saveGuildPatch(guild.id, { sentinelFloodCount: count, ...(seconds !== null ? { sentinelFloodSeconds: seconds } : {}) });
+        return interaction.reply({ content: `sentinel flood set to **${count}** msgs in **${seconds ?? cfg.floodSeconds}s**.`, ephemeral: true });
+    }
+    if (sub === 'duplicate-payloads') {
+        const count = interaction.options.getInteger('count');
+        const seconds = interaction.options.getInteger('seconds');
+        const minlength = interaction.options.getInteger('minlength');
+        if (count === 1) return interaction.reply({ content: 'duplicate-payloads count must be `0` (off) or `2-20`.', ephemeral: true });
+        await saveGuildPatch(guild.id, {
+            sentinelDupCount: count,
+            ...(seconds !== null ? { sentinelDupSeconds: seconds } : {}),
+            ...(minlength !== null ? { sentinelDupMinLength: minlength } : {})
+        });
+        return interaction.reply({
+            content: count === 0
+                ? 'sentinel duplicate-payloads: **off**'
+                : `sentinel duplicate-payloads set to **${count}x** in **${seconds ?? cfg.dupSeconds}s** (min **${minlength ?? cfg.dupMinLength}** chars).`,
+            ephemeral: true
+        });
+    }
+    if (sub === 'wall') {
+        const linesCount = interaction.options.getInteger('lines');
+        if (linesCount > 0 && linesCount < 5) return interaction.reply({ content: 'line breaks must be `0` (off) or `5-200`.', ephemeral: true });
+        await saveGuildPatch(guild.id, { sentinelNewlineLimit: linesCount });
+        return interaction.reply({ content: linesCount === 0 ? 'sentinel wall: **off**' : `sentinel wall: **${linesCount}** line breaks / msg`, ephemeral: true });
+    }
+    if (sub === 'chars') {
+        const count = interaction.options.getInteger('count');
+        if (!Number.isInteger(count) || count < 0 || count > 4000) {
+            return interaction.reply({ content: 'chars must be `0` (off) or `1-4000`.', ephemeral: true });
+        }
+        await saveGuildPatch(guild.id, { sentinelCharLimit: count });
+        return interaction.reply({ content: count === 0 ? 'sentinel chars: **off**' : `sentinel chars: **${count}** / msg`, ephemeral: true });
+    }
+    if (sub === 'threads') {
+        const count = interaction.options.getInteger('count');
+        if (count === 1) return interaction.reply({ content: 'thread-flood count must be `0` (off) or `2-20`.', ephemeral: true });
+        await saveGuildPatch(guild.id, { sentinelThreadLimit: count });
+        return interaction.reply({ content: count === 0 ? 'sentinel thread-flood: **off**' : `sentinel thread-flood set to **${count}** / 60s.`, ephemeral: true });
+    }
+    if (sub === 'voice') {
+        const joins = interaction.options.getInteger('joins');
+        if (joins === 1) return interaction.reply({ content: 'VC cycling joins must be `0` (off) or `2-30`.', ephemeral: true });
+        await saveGuildPatch(guild.id, { sentinelVcJoinLimit: joins });
+        return interaction.reply({ content: joins === 0 ? 'sentinel VC join-leave cycling: **off**' : `sentinel VC join-leave cycling set to **${joins}** joins / 20s.`, ephemeral: true });
+    }
+    if (sub === 'mentions') {
+        const count = interaction.options.getInteger('count');
+        await saveGuildPatch(guild.id, { sentinelMentionLimit: count });
+        return interaction.reply({ content: `sentinel mention cap set to **${count}**.`, ephemeral: true });
+    }
+    if (sub === 'files') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { sentinelBlockFiles: enabled });
+        return interaction.reply({ content: `sentinel dangerous files: **${enabled ? 'blocked' : 'allowed'}**.`, ephemeral: true });
+    }
+    if (sub === 'pingmodrole') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { sentinelPingModRole: enabled });
+        return interaction.reply({ content: `sentinel pingmodrole: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'action') {
+        const type = interaction.options.getString('type');
+        const rawDur = interaction.options.getString('duration');
+        if (rawDur) {
+            const parsed = parseDuration(rawDur);
+            if (!parsed || parsed.permanent || parsed.ms < 60_000 || parsed.ms > MAX_TIMEOUT_MS) {
+                return interaction.reply({ content: 'invalid mute duration (1m-27d).', ephemeral: true });
+            }
+        }
+        await saveGuildPatch(guild.id, { sentinelAction: type, ...(rawDur ? { sentinelMute: rawDur.trim().toLowerCase() } : {}) });
+        return interaction.reply({ content: `sentinel action: **${type}**${type === 'mute' ? ` (${rawDur ? rawDur.trim().toLowerCase() : cfg.muteDuration})` : ''}.`, ephemeral: true });
+    }
+    return interaction.reply({ content: 'unknown subcommand.', ephemeral: true });
+}
+
+async function runIntegrityCommand(interaction) {
+    const guild = interaction.guild;
+    const sub = interaction.options.getSubcommand?.() || 'status';
+    const cfg = (process.env.MONGODB_URI ? await getCachedGuildConfig(guild.id) : config) ?? {};
+    if (sub === 'status') {
+        const lines = [
+            `\`-\` enabled: **${cfg.vanguardIntegrityEnabled ? 'true' : 'false'}**`,
+            `\`-\` bots: **${cfg.vanguardWatchBots === false ? 'off' : 'on'}** (auto-kick: **${cfg.vanguardKickBots ? 'on' : 'off'}**)`,
+            `\`-\` webhooks: **${cfg.vanguardWatchWebhooks === false ? 'off' : 'on'}** (auto-delete: **${cfg.vanguardDeleteWebhooks ? 'on' : 'off'}**)`,
+            `\`-\` perms/settings: **${cfg.vanguardWatchPerms === false ? 'off' : 'on'}**`,
+            `\`-\` creates: **${cfg.vanguardCreateLimit ?? DEFAULT_INTEGRITY.createLimit}** per **5m**`
+        ];
+        return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+    }
+    if (sub === 'on' || sub === 'off') {
+        await saveGuildPatch(guild.id, { vanguardIntegrityEnabled: sub === 'on' });
+        return interaction.reply({ content: `vanguard integrity: **${sub}**`, ephemeral: true });
+    }
+    if (sub === 'bots') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { vanguardWatchBots: enabled });
+        return interaction.reply({ content: `bot-add alerts: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'kickbots') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { vanguardKickBots: enabled });
+        return interaction.reply({ content: `auto-kick unauthorized bots: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'webhooks') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { vanguardWatchWebhooks: enabled });
+        return interaction.reply({ content: `webhook alerts: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'deletewebhooks') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { vanguardDeleteWebhooks: enabled });
+        return interaction.reply({ content: `auto-delete unauthorized webhooks: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'perms') {
+        const enabled = interaction.options.getBoolean('enabled');
+        await saveGuildPatch(guild.id, { vanguardWatchPerms: enabled });
+        return interaction.reply({ content: `perm/settings alerts: **${enabled ? 'on' : 'off'}**`, ephemeral: true });
+    }
+    if (sub === 'creates') {
+        const limit = interaction.options.getInteger('limit');
+        await saveGuildPatch(guild.id, { vanguardCreateLimit: limit });
+        return interaction.reply({ content: `create spike limit set to **${limit}** per **5m**.`, ephemeral: true });
+    }
+    return interaction.reply({ content: 'unknown subcommand.', ephemeral: true });
+}
 
 async function login() {
     try {
