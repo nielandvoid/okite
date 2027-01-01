@@ -42,6 +42,18 @@ test('sm relays a literal command once only when configured as a direct sendmess
     assert.equal(calls[0].msg.author, interaction.user);
 });
 
+test('sm without explicit channel relays only in the same channel', async () => {
+    const { run, sent, interaction, calls, aliases } = setup('!ban 1264872781393301557 reason');
+    aliases.set('sm', 'sendmessage');
+    interaction.sourceMessage.channelId = sent.channelId;
+    interaction.sourceMessage.content = `!sm ${sent.content}`;
+    await run();
+    assert.equal(calls.length, 1);
+    interaction.sourceMessage.channelId = '9';
+    await run();
+    assert.equal(calls.length, 1);
+});
+
 test('keeps confirmation and moderation identity with the administrator', async () => {
     const { run, sent, member, interaction, calls } = setup();
     await run();

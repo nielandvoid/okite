@@ -10,7 +10,6 @@ create table if not exists message_index (
 create index if not exists message_index_user_idx on message_index (guild_id, user_id, created_at);
 alter table message_index enable row level security;
 
--- ban decisions; save attachments or not
 create table if not exists pending_bans (
     id uuid primary key default gen_random_uuid(),
     guild_id text not null,

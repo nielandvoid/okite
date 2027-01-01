@@ -8,7 +8,7 @@ if (!/^\d{15,25}$/.test(guildId || '')) {
     process.exit(1);
 }
 const database = openDatabase();
-const TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans', 'guild_snapshots'];
+const TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans', 'guild_snapshots', 'scheduled_messages'];
 
 (async () => {
     const counts = {};
@@ -24,7 +24,7 @@ const TABLES = ['infractions', 'message_index', 'message_cache', 'pending_bans',
         const { error } = await database.from(table).delete().eq('guild_id', guildId);
         if (error) { console.error(`failed on ${table}: ${error.message}. run it again to finish.`); process.exit(1); }
     }
-    const { error } = await database.from('bot_state').delete().in('key', [`case_floor:${guildId}`, `guild_left:${guildId}`]);
+    const { error } = await database.from('bot_state').delete().in('key', [`case_floor:${guildId}`, `guild_left:${guildId}`, `rules_posts:${guildId}`, `perms_undo:${guildId}`]);
     if (error) throw error;
     if (process.env.MONGODB_URI) {
         const mongoose = require('mongoose');

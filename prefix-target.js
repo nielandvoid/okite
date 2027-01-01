@@ -2,6 +2,12 @@ const direct = /^(?:<@!?\d+>|\d{17,20})$/;
 const caseNumber = /^#?\d{1,7}$/;
 const dayCount = /^\d{1,3}d?$/i;
 const actions = ['ban', 'kick', 'softban', 'mute', 'unmute', 'unban'];
+const shortOptions = { '-mn': '--modnote', '-U': '--urgent', '-u': '--user', '-s': '--silent', '-r': '--rule', '-R': '--reason', '-d': '--duration' };
+
+function expandModerationOptions(text) {
+    return text.replace(/(^|\s)(-\w+)(?=\s|$)/g, (match, space, flag) =>
+        shortOptions[flag] ? space + shortOptions[flag] : match);
+}
 
 function readTarget(text) {
     const match = text.startsWith('"') ? /^"([^"]+)"(?=\s|$)/.exec(text) : /^(\S+)/.exec(text);
@@ -53,9 +59,12 @@ function prefixTarget(command, text, { subs, duration, replying, isChannel }) {
         start = 1;
         mode = 'text';
     } else if (command === 'joingate') {
-        if (!['allow', 'unallow'].includes(first)) return null;
+        if (!['whitelist', 'blacklist', 'unblacklist', 'allow', 'unallow'].includes(first)) return null;
         start = 1;
-    } else if (command !== 'whois') return null;
+    } else if (command === 'invites') {
+        if (['top', 'lb', 'leaderboard'].includes(first)) return null;
+        start = ['source', 'from', 'who'].includes(first) ? 1 : 0;
+    } else if (command !== 'whois' && command !== 'avatar') return null;
 
     if (mode === 'action') {
         while (/^(?:--silent|-s)$/i.test(word(start))) start++;
@@ -74,7 +83,7 @@ function prefixTarget(command, text, { subs, duration, replying, isChannel }) {
     let name = target.name;
     let tail = target.tail;
     if (!target.quoted && mode !== 'text') {
-        const marker = mode === 'action' && words.find((m, i) => i > start && (/^--|^-[su]$/i.test(m[0]) || duration(m[0])));
+        const marker = mode === 'action' && words.find((m, i) => i > start && (Object.hasOwn(shortOptions, m[0]) || /^--|^-[sUu]$|^r?\d+(?:[._]\d+)*$/i.test(m[0]) || duration(m[0])));
         const boundary = marker ? marker.index - words[start].index : body.length;
         name = body.slice(0, boundary).trim();
         tail = body.slice(boundary).trim();
@@ -85,4 +94,4 @@ function prefixTarget(command, text, { subs, duration, replying, isChannel }) {
     };
 }
 
-module.exports = { prefixTarget, readTarget, direct };
+module.exports = { prefixTarget, readTarget, direct, expandModerationOptions };

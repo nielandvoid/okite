@@ -15,8 +15,14 @@ async function relayCommand({ interaction, sent, content, botId, commands, getPr
     if (sourceMessage) {
         if (sourceMessage.author.id !== user.id || sourceMessage.guildId !== guildId || !sourceMessage.content.startsWith(prefix)) return;
         const source = sourceMessage.content.slice(prefix.length).trim();
-        const match = /^(\S+)\s+(?:<#(\d+)>|(\d+))\s+([\s\S]+)$/.exec(source);
-        if (!match || (match[2] || match[3]) !== sent.channelId || match[4] !== content) return;
+        const explicit = /^(\S+)\s+(?:<#(\d+)>|(\d+))\s+([\s\S]+)$/.exec(source);
+        const implicit = /^(\S+)\s+([\s\S]+)$/.exec(source);
+        const match = explicit && (explicit[2] || explicit[3]) === sent.channelId && explicit[4] === content
+            ? explicit
+            : implicit && sourceMessage.channelId === sent.channelId && implicit[2] === content
+                ? implicit
+                : null;
+        if (!match) return;
         const invoked = match[1].toLowerCase();
         const command = Object.hasOwn(commands, invoked) ? invoked : (await getAliases(guildId)).get(invoked)?.trim().toLowerCase();
         if (!command || !Object.hasOwn(commands, command) || commands[command] !== 'sendmessage') return;

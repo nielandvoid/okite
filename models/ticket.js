@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const ticketSchema = new mongoose.Schema({
     guildId: { type: String, required: true, index: true },
     userId: { type: String, required: true, index: true },
+    mode: { type: String, default: 'dm' },
     number: { type: Number, default: 0 },
     channelId: { type: String, default: null },
     threadId: { type: String, default: null, index: true },

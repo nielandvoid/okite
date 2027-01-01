@@ -25,7 +25,7 @@ function picker(i) {
         const options = server.slice(n, n + 25).map(e => ({
             label: ':' + e.name + ':', value: e.id, emoji: { id: e.id, name: e.name, animated: !!e.animated }
         }));
-        const range = server.length > 25 ? ' · ' + (n + 1) + '–' + (n + options.length) : '';
+        const range = server.length > 25 ? ' (' + (n + 1) + '–' + (n + options.length) + ')' : '';
         modal.addLabelComponents(dropdown('server_' + n, 'server emojis' + range, options));
     }
     const input = new TextInputBuilder().setCustomId('emoji').setStyle(TextInputStyle.Short)
